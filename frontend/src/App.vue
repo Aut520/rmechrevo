@@ -6,6 +6,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 
 import type {
   Tab,
+  GpuModeCode,
   Telemetry,
   CustomTuningConfig,
   BatteryInfo,
@@ -33,10 +34,24 @@ import SystemView from './views/SystemView.vue'
 
 const active = ref<Tab>('overview')
 const connected = ref(false)
-const busy = ref(false)
+const commandBusy = ref(false)
+const pendingActions = ref<Set<string>>(new Set())
+const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const busy = computed(() => commandBusy.value || pendingActions.value.size > 0)
 const errorMessage = ref<string | null>(null)
 const confirmation = ref<ConfirmationInfo | null>(null)
 const showAppearance = ref(false)
+
+const LONG_ACTIONS = new Set([
+  'InstallDrivers',
+  'InstallAcpiPatches',
+  'RollbackAcpiPatches',
+  'InstallHibernateFix',
+  'RollbackHibernateFix',
+  'SwitchGpuMode',
+  'SetDgpuRuntimePower'
+])
+const LONG_ACTION_TIMEOUT_MS = 45000
 
 const systemInfo = reactive<SystemInfo>({
   product_name: 'Linux 硬件控制中心',
@@ -62,7 +77,9 @@ const fnLock = ref<boolean>(false)
 const winLock = ref<boolean>(false)
 const touchpadDisabled = ref<boolean>(false)
 const batteryLimitMode = ref<number>(1)
-const gpuMode = ref<string>('独显直连')
+const gpuMode = ref<string>('检测中...')
+const gpuModeCode = ref<GpuModeCode>('unknown')
+const pendingGpuMode = ref<string | null>(null)
 const cpuUnlocked = ref<boolean>(false)
 
 const rgb = reactive<RgbState>({
@@ -73,35 +90,36 @@ const rgb = reactive<RgbState>({
   brightness: 100,
   effect_mode: 0
 })
+const lastStaticRgb = ref<[number, number, number]>([255, 255, 255])
 
 const batteryInfo = reactive<BatteryInfo>({
-  capacity: 100,
-  status: '未充电 (适配器直通)',
-  is_ac_online: true,
-  voltage: 16.9,
+  capacity: 0,
+  status: '读取中...',
+  is_ac_online: false,
+  voltage: 0,
   current_ma: 0,
   power_w: 0.0,
-  health_percent: 100,
+  health_percent: 0,
   cycle_count: 0,
-  charge_now_mah: 5200,
-  charge_full_mah: 5200,
-  charge_design_mah: 5200,
-  limit_mode: 1,
-  limit_mode_reg: 2,
-  limit_up: 80,
-  limit_down: 75,
-  hardware_status_msg: '当前处于日常平衡养护模式 (80%)。'
+  charge_now_mah: 0,
+  charge_full_mah: 0,
+  charge_design_mah: 0,
+  limit_mode: -1,
+  limit_mode_reg: 0,
+  limit_up: 0,
+  limit_down: 0,
+  hardware_status_msg: '正在读取电池信息...'
 })
 
 const driverStatus = reactive<DriverStatus>({
-  ready: true,
-  acpi_call_loaded: true,
-  acpi_call_installed: true,
-  uniwill_loaded: true,
-  hotkey_ready: true,
+  ready: false,
+  acpi_call_loaded: false,
+  acpi_call_installed: false,
+  uniwill_loaded: false,
+  hotkey_ready: false,
   hotkey_device: null,
   hotkey_name: null,
-  message: '硬件控制通道已就绪',
+  message: '正在检测硬件通道...',
   hardware_info: {
     product_name: '--',
     board_name: '--',
@@ -152,8 +170,19 @@ const cpuMaxPl2 = computed(() => 140)
 const activeTitle = computed(() => tabs.find(t => t.id === active.value)?.name || '概览大厅')
 
 const validation = computed(() => {
-  if (![tuning.cpu_pl1, tuning.cpu_pl2, tuning.cpu_pl4, tuning.gpu_dynamic_boost].every(Number.isInteger)) {
-    return '请输入整数功耗参数'
+  if (
+    ![
+      tuning.cpu_pl1,
+      tuning.cpu_pl2,
+      tuning.cpu_pl4,
+      tuning.gpu_core_offset,
+      tuning.gpu_mem_offset,
+      tuning.gpu_dynamic_boost,
+      tuning.fan_left_duty,
+      tuning.fan_right_duty
+    ].every(Number.isInteger)
+  ) {
+    return '请输入整数调校参数'
   }
   const maxPl1 = cpuUnlocked.value ? 140 : 120
   if (tuning.cpu_pl1 < 35 || tuning.cpu_pl1 > maxPl1) {
@@ -168,11 +197,14 @@ const validation = computed(() => {
   if (tuning.gpu_dynamic_boost < 0 || tuning.gpu_dynamic_boost > 25) {
     return 'Dynamic Boost 范围为 0 ~ 25 W'
   }
-  if (tuning.gpu_core_offset < -100 || tuning.gpu_core_offset > 250) {
-    return 'GPU 核心偏移范围为 -100 ~ +250 MHz'
+  if (tuning.gpu_core_offset < -500 || tuning.gpu_core_offset > 500) {
+    return 'GPU 核心偏移范围为 -500 ~ +500 MHz'
   }
-  if (tuning.gpu_mem_offset < -200 || tuning.gpu_mem_offset > 1000) {
-    return 'GPU 显存偏移范围为 -200 ~ +1000 MHz'
+  if (tuning.gpu_mem_offset < -1000 || tuning.gpu_mem_offset > 1500) {
+    return 'GPU 显存偏移范围为 -1000 ~ +1500 MHz'
+  }
+  if (tuning.fan_left_duty < 20 || tuning.fan_left_duty > 100 || tuning.fan_right_duty < 20 || tuning.fan_right_duty > 100) {
+    return '自定义风扇转速范围为 20 ~ 100 %'
   }
   return null
 })
@@ -181,14 +213,51 @@ function reportError(msg: string) {
   errorMessage.value = msg
 }
 
+function addPendingAction(action: string) {
+  const existingTimer = pendingTimers.get(action)
+  if (existingTimer) clearTimeout(existingTimer)
+  const next = new Set(pendingActions.value)
+  next.add(action)
+  pendingActions.value = next
+  const timer = setTimeout(() => {
+    clearPendingAction(action)
+    reportError(`操作超时 (${action})，请检查服务状态`)
+  }, LONG_ACTION_TIMEOUT_MS)
+  pendingTimers.set(action, timer)
+}
+
+function clearPendingAction(action: string) {
+  const timer = pendingTimers.get(action)
+  if (timer) {
+    clearTimeout(timer)
+    pendingTimers.delete(action)
+  }
+  if (pendingActions.value.has(action)) {
+    const next = new Set(pendingActions.value)
+    next.delete(action)
+    pendingActions.value = next
+  }
+}
+
+function clearPendingActions(actions: string[]) {
+  for (const action of actions) {
+    clearPendingAction(action)
+  }
+}
+
 async function command(action: string, payload: Record<string, any> = {}) {
-  busy.value = true
+  if (action !== 'GetStatus' && busy.value) return
+  commandBusy.value = true
+  if (LONG_ACTIONS.has(action)) {
+    addPendingAction(action)
+  }
   try {
     await invoke('send_command', { action, payload })
   } catch (err) {
+    clearPendingAction(action)
     reportError(`操作失败 (${action}): ${err}`)
   } finally {
-    busy.value = false
+    commandBusy.value = false
   }
 }
 
@@ -252,10 +321,18 @@ async function setRgbBrightness(percent: number) {
 }
 
 async function selectRgbEffect(effectMode: number) {
+  const wasBreathing = rgb.effect_mode === 2
   rgb.effect_mode = effectMode
   rgb.enabled = true
   if (rgb.brightness === 0) rgb.brightness = 100
   await command('SetRgbEffect', { effect_mode: effectMode })
+  if (wasBreathing && effectMode === 0) {
+    const [r, g, b] = lastStaticRgb.value
+    rgb.r = r
+    rgb.g = g
+    rgb.b = b
+    await command('SetRgbColor', { r, g, b })
+  }
 }
 
 async function selectRgbColor(color: ColorItem) {
@@ -265,6 +342,9 @@ async function selectRgbColor(color: ColorItem) {
   rgb.enabled = true
   if (rgb.brightness === 0) rgb.brightness = 100
   if (rgb.effect_mode === 1) rgb.effect_mode = 0
+  if (rgb.effect_mode !== 2) {
+    lastStaticRgb.value = [color.value[0], color.value[1], color.value[2]]
+  }
   await command('SetRgbColor', {
     r: color.value[0],
     g: color.value[1],
@@ -350,20 +430,30 @@ function applyFullStatus(p: any) {
   if (p.rgb_b !== undefined) rgb.b = p.rgb_b
   if (p.rgb_brightness !== undefined) rgb.brightness = p.rgb_brightness
   if (p.rgb_effect_mode !== undefined) rgb.effect_mode = p.rgb_effect_mode
+  if (rgb.effect_mode === 0) {
+    lastStaticRgb.value = [rgb.r, rgb.g, rgb.b]
+  }
 
   if (p.battery_limit_mode !== undefined) {
     batteryLimitMode.value = p.battery_limit_mode
     batteryInfo.limit_mode = p.battery_limit_mode
   }
   if (p.battery_info) Object.assign(batteryInfo, p.battery_info)
-  if (p.tuning) {
+  if (p.tuning && !tuningDirty.value) {
     Object.assign(tuning, p.tuning)
-    if (tuning.cpu_pl1 > 120) cpuUnlocked.value = true
+    cpuUnlocked.value = tuning.cpu_pl1 > 120
   }
   if (p.gpu_mode) gpuMode.value = p.gpu_mode
+  if (p.gpu_mode_code) gpuModeCode.value = p.gpu_mode_code
+  if ('pending_gpu_mode' in p) pendingGpuMode.value = p.pending_gpu_mode ?? null
   if (p.driver_status) Object.assign(driverStatus, p.driver_status)
   if (p.acpi_patch_status) Object.assign(acpiPatchStatus, p.acpi_patch_status)
   if (p.hibernate_status) Object.assign(hibernateStatus, p.hibernate_status)
+}
+
+function handleEventFailure(p: any, fallbackMsg: string) {
+  reportError(p?.message || fallbackMsg)
+  requestFullStatus()
 }
 
 function handleIpcEvent(event: any) {
@@ -376,51 +466,100 @@ function handleIpcEvent(event: any) {
       applyFullStatus(p)
       break
     case 'ModeChanged':
+      if (p.success === false) {
+        handleEventFailure(p, '切换性能模式失败')
+        break
+      }
       if (p.mode !== undefined) {
         currentMode.value = p.mode
         if (p.mode !== 0) turboSubMode.value = 1
       }
       break
     case 'TurboSubModeChanged':
+      if (p.success === false) {
+        handleEventFailure(p, '切换狂暴子模式失败')
+        break
+      }
       if (p.sub_mode !== undefined) turboSubMode.value = p.sub_mode
       break
     case 'FanBoostChanged':
+      if (p.success === false) {
+        handleEventFailure(p, '切换暴风强冷失败')
+        break
+      }
       if (p.enabled !== undefined) fanBoost.value = p.enabled
       break
     case 'RgbChanged':
+      if (p.success === false) {
+        handleEventFailure(p, '设置键盘背光失败')
+        break
+      }
       if (p.enabled !== undefined) rgb.enabled = p.enabled
       if (p.r !== undefined) rgb.r = p.r
       if (p.g !== undefined) rgb.g = p.g
       if (p.b !== undefined) rgb.b = p.b
       if (p.brightness !== undefined) rgb.brightness = p.brightness
       if (p.effect_mode !== undefined) rgb.effect_mode = p.effect_mode
+      if (rgb.effect_mode === 0) {
+        lastStaticRgb.value = [rgb.r, rgb.g, rgb.b]
+      }
       break
     case 'BatteryLimitChanged':
+      if (p.success === false) {
+        handleEventFailure(p, '设置充电上限失败')
+        break
+      }
       if (p.mode !== undefined) batteryLimitMode.value = p.mode
       if (p.battery_info) Object.assign(batteryInfo, p.battery_info)
       break
     case 'TuningResult':
+      if (p.success === false) {
+        handleEventFailure(p, '应用自定义调校参数失败')
+        break
+      }
       tuningDirty.value = false
       break
     case 'SwitchChanged':
+      if (p.success === false) {
+        handleEventFailure(p, '切换快捷开关失败')
+        break
+      }
       if (p.switch_name === 'win_lock') winLock.value = p.state
       if (p.switch_name === 'touchpad_disabled' || p.switch_name === 'touchpad') touchpadDisabled.value = p.state
       if (p.switch_name === 'fn_lock') fnLock.value = p.state
       break
     case 'GpuModeResult':
+      clearPendingActions(['SwitchGpuMode', 'SetDgpuRuntimePower'])
       if (p.current_mode) gpuMode.value = p.current_mode
+      if (p.gpu_mode_code) gpuModeCode.value = p.gpu_mode_code
+      if ('pending_gpu_mode' in p) pendingGpuMode.value = p.pending_gpu_mode ?? null
+      if (p.success === false) {
+        handleEventFailure(p, '显卡模式操作失败')
+      }
       break
     case 'DriverInstallResult':
+      clearPendingAction('InstallDrivers')
       if (p.status) Object.assign(driverStatus, p.status)
-      if (p.success === false && p.message) reportError(p.message)
+      if (p.success === false) handleEventFailure(p, '驱动安装失败')
       break
     case 'AcpiPatchResult':
+      clearPendingActions(['InstallAcpiPatches', 'RollbackAcpiPatches'])
       if (p.status) Object.assign(acpiPatchStatus, p.status)
-      if (p.success === false && p.message) reportError(p.message)
+      if (p.success === false) handleEventFailure(p, 'ACPI 补丁操作失败')
       break
     case 'HibernateFixResult':
+      clearPendingActions(['InstallHibernateFix', 'RollbackHibernateFix'])
       if (p.status) Object.assign(hibernateStatus, p.status)
-      if (p.success === false && p.message) reportError(p.message)
+      if (p.success === false) handleEventFailure(p, '休眠修复操作失败')
+      break
+    case 'Error':
+      if (typeof p.action === 'string' && p.action) {
+        clearPendingAction(p.action)
+      } else {
+        clearPendingActions(Array.from(pendingActions.value))
+      }
+      reportError(p.message ? (p.action ? `${p.action}: ${p.message}` : p.message) : '操作失败')
+      requestFullStatus()
       break
   }
 }
@@ -462,17 +601,29 @@ onMounted(async () => {
         if (p.fan_cpu_rpm !== undefined) telemetry.fan_cpu_rpm = p.fan_cpu_rpm
         if (p.fan_gpu_rpm !== undefined) telemetry.fan_gpu_rpm = p.fan_gpu_rpm
         if (p.battery) {
+          if (p.battery.is_ac_online !== undefined) batteryInfo.is_ac_online = p.battery.is_ac_online
           if (p.battery.capacity !== undefined) batteryInfo.capacity = p.battery.capacity
+          if (p.battery.status) {
+            if (
+              p.battery.status === '未充电 (电源接通)' &&
+              batteryInfo.is_ac_online &&
+              batteryInfo.limit_up > 0 &&
+              batteryInfo.limit_up < 100 &&
+              batteryInfo.capacity >= batteryInfo.limit_up
+            ) {
+              batteryInfo.status = '未充电 (适配器直通)'
+            } else {
+              batteryInfo.status = p.battery.status
+            }
+          }
           if (p.battery.voltage !== undefined) batteryInfo.voltage = p.battery.voltage
           if (p.battery.current_ma !== undefined) batteryInfo.current_ma = p.battery.current_ma
           if (p.battery.power_w !== undefined) batteryInfo.power_w = p.battery.power_w
-          if (p.battery.is_ac_online !== undefined) batteryInfo.is_ac_online = p.battery.is_ac_online
           if (p.battery.limit_mode !== undefined && p.battery.limit_mode >= 0) {
             batteryInfo.limit_mode = p.battery.limit_mode
             batteryLimitMode.value = p.battery.limit_mode
             if (p.battery.limit_up !== undefined) batteryInfo.limit_up = p.battery.limit_up
             if (p.battery.limit_down !== undefined) batteryInfo.limit_down = p.battery.limit_down
-            if (p.battery.status) batteryInfo.status = p.battery.status
             if (p.battery.hardware_status_msg) batteryInfo.hardware_status_msg = p.battery.hardware_status_msg
           }
         }
@@ -506,7 +657,6 @@ onMounted(async () => {
       const info = await invoke<SystemInfo>('get_system_info')
       if (info) {
         Object.assign(systemInfo, info)
-        if (info.gpu_mode) gpuMode.value = info.gpu_mode
       }
     } catch {}
 
@@ -549,6 +699,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   unlisteners.forEach(stop => stop())
+  pendingTimers.forEach(timer => clearTimeout(timer))
+  pendingTimers.clear()
 })
 </script>
 
@@ -581,6 +733,8 @@ onUnmounted(() => {
             :win-lock="winLock"
             :touchpad-disabled="touchpadDisabled"
             :gpu-mode="gpuMode"
+            :gpu-mode-code="gpuModeCode"
+            :pending-gpu-mode="pendingGpuMode"
             :tuning="tuning"
             :cpu-unlocked="cpuUnlocked"
             :tuning-dirty="tuningDirty"
@@ -604,6 +758,7 @@ onUnmounted(() => {
             v-else-if="active === 'keyboard'"
             :rgb="rgb"
             :fn-lock="fnLock"
+            :busy="busy"
             @set-rgb-power="setRgbPower"
             @set-rgb-brightness="setRgbBrightness"
             @select-rgb-effect="selectRgbEffect"
@@ -616,6 +771,8 @@ onUnmounted(() => {
             :battery-info="batteryInfo"
             :battery-limit-mode="batteryLimitMode"
             :gpu-mode="gpuMode"
+            :gpu-mode-code="gpuModeCode"
+            :pending-gpu-mode="pendingGpuMode"
             :busy="busy"
             @refresh-status="command('GetStatus')"
             @select-battery-limit="selectBatteryLimit"

@@ -52,6 +52,7 @@ function handleToggle(id: string) {
         <strong class="switch-label">{{ item.label }}</strong>
         <button
           role="switch"
+          :aria-checked="item.state ? 'true' : 'false'"
           :aria-label="`${item.label}开关`"
           class="ios-toggle"
           :class="{ on: item.state }"

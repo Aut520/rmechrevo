@@ -145,16 +145,38 @@ impl AppConfig {
         None
     }
 
+    pub fn load_readonly() -> Option<Self> {
+        let path = PathBuf::from("/etc/rmechrevo/config.json");
+        let content = fs::read_to_string(path).ok()?;
+        let cfg = serde_json::from_str::<AppConfig>(&content).ok()?;
+        Some(AppConfig {
+            dirty: Arc::new(AtomicBool::new(false)),
+            ..cfg
+        })
+    }
+
     pub fn load() -> Self {
         let path = Self::get_config_path();
         if path.exists() {
             if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(cfg) = serde_json::from_str::<AppConfig>(&content) {
-                    crate::log_debug!("[配置持久化] 已读取配置: {:?}", path);
-                    return AppConfig {
-                        dirty: Arc::new(AtomicBool::new(false)),
-                        ..cfg
-                    };
+                match serde_json::from_str::<AppConfig>(&content) {
+                    Ok(cfg) => {
+                        crate::log_debug!("[配置持久化] 已读取配置: {:?}", path);
+                        return AppConfig {
+                            dirty: Arc::new(AtomicBool::new(false)),
+                            ..cfg
+                        };
+                    }
+                    Err(e) => {
+                        let bak_path = path.with_extension("json.corrupt.bak");
+                        let _ = fs::copy(&path, &bak_path);
+                        crate::log_error!(
+                            "[配置持久化] 解析 {:?} 失败 ({}), 已备份至 {:?}",
+                            path,
+                            e,
+                            bak_path
+                        );
+                    }
                 }
             }
         }
@@ -198,7 +220,11 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<(), String> {
         self.dirty.store(false, Ordering::Release);
-        self.save_internal()
+        if let Err(e) = self.save_internal() {
+            self.dirty.store(true, Ordering::Release);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn save_internal(&self) -> Result<(), String> {

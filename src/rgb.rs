@@ -148,18 +148,21 @@ impl RgbKeyboard {
         (lr, lg, lb)
     }
 
-    fn trigger_hardware_latch(&self, rainbow_mode: bool) {
-        let cur_67 = self.ec.read(ADDR_TRIGGER_BYTE).unwrap_or(0);
-        let mode_bit = if rainbow_mode { FLAG_RAINBOW_MODE } else { 0x00 };
-        let latch_on = (cur_67 & 0x5E) | FLAG_RGB_TRIGGER | mode_bit;
-        let _ = self.ec.write(ADDR_TRIGGER_BYTE, latch_on);
-        let cur_5d = self.ec.read(ADDR_TRIGGER_BYTE2).unwrap_or(0);
-        let _ = self.ec.write(ADDR_TRIGGER_BYTE2, cur_5d | FLAG_RGB_TRIGGER);
-        std::thread::sleep(std::time::Duration::from_millis(35));
-        let latch_off = (cur_67 & 0x5E) | mode_bit;
-        let _ = self.ec.write(ADDR_TRIGGER_BYTE, latch_off);
-        let _ = self.ec.write(ADDR_TRIGGER_BYTE2, cur_5d & !FLAG_RGB_TRIGGER);
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    fn trigger_hardware_latch(&self, rainbow_mode: bool) -> Result<(), String> {
+        self.ec.with_lock(|ec| -> Result<(), String> {
+            let cur_67 = ec.read(ADDR_TRIGGER_BYTE)?;
+            let cur_5d = ec.read(ADDR_TRIGGER_BYTE2)?;
+            let mode_bit = if rainbow_mode { FLAG_RAINBOW_MODE } else { 0x00 };
+            let latch_on = (cur_67 & 0x5E) | FLAG_RGB_TRIGGER | mode_bit;
+            ec.write(ADDR_TRIGGER_BYTE, latch_on)?;
+            ec.write(ADDR_TRIGGER_BYTE2, cur_5d | FLAG_RGB_TRIGGER)?;
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            let latch_off = (cur_67 & 0x5E) | mode_bit;
+            ec.write(ADDR_TRIGGER_BYTE, latch_off)?;
+            ec.write(ADDR_TRIGGER_BYTE2, cur_5d & !FLAG_RGB_TRIGGER)?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(())
+        })
     }
 
     fn apply_active_state(&self) -> Result<(), String> {
@@ -172,15 +175,15 @@ impl RgbKeyboard {
         let (reg_8c_bri, reg_ab_bri) = Self::brightness_to_hardware(brightness);
         let kernel_bri = ((brightness as u32 * 200) / 100) as u8;
 
-        let _ = self.ec.write(ADDR_AP_OEM, FLAG_AP_OEM_ONLINE);
-        let cur_66 = self.ec.read(ADDR_SUPPORT_BYTE2).unwrap_or(0);
-        let _ = self.ec.write(ADDR_SUPPORT_BYTE2, cur_66 | FLAG_RGB_SUPPORT);
+        self.ec.write(ADDR_AP_OEM, FLAG_AP_OEM_ONLINE)?;
+        let cur_66 = self.ec.read(ADDR_SUPPORT_BYTE2)?;
+        self.ec.write(ADDR_SUPPORT_BYTE2, cur_66 | FLAG_RGB_SUPPORT)?;
 
-        let cur_8c = self.ec.read(ADDR_SINGLEKBL_ENABLE).unwrap_or(0);
-        let _ = self.ec.write(ADDR_SINGLEKBL_ENABLE, (cur_8c & 0x0D) | reg_8c_bri);
+        let cur_8c = self.ec.read(ADDR_SINGLEKBL_ENABLE)?;
+        self.ec.write(ADDR_SINGLEKBL_ENABLE, (cur_8c & 0x0D) | reg_8c_bri)?;
 
-        let cur_ab = self.ec.read(ADDR_BRIGHTNESS_MODE).unwrap_or(0);
-        let _ = self.ec.write(ADDR_BRIGHTNESS_MODE, (cur_ab & 0x1F) | reg_ab_bri);
+        let cur_ab = self.ec.read(ADDR_BRIGHTNESS_MODE)?;
+        self.ec.write(ADDR_BRIGHTNESS_MODE, (cur_ab & 0x1F) | reg_ab_bri)?;
 
         let mut r = SAVED_R.load(Ordering::Relaxed);
         let mut g = SAVED_G.load(Ordering::Relaxed);
@@ -197,15 +200,13 @@ impl RgbKeyboard {
                 let _ = fs::write(Self::SYSFS_RAINBOW, "1\n");
                 let _ = fs::write(Self::SYSFS_BRIGHTNESS, format!("{}\n", kernel_bri));
 
-                let cur_c5 = self.ec.read(ADDR_EFFECT_SUB).unwrap_or(0);
-                let _ = self.ec.write(ADDR_EFFECT_SUB, cur_c5 & 0xF8);
-                let _ = self.ec.write(ADDR_RGB_R, 0);
-                let _ = self.ec.write(ADDR_RGB_G, 0);
-                let _ = self.ec.write(ADDR_RGB_B, 0);
-                let _ = self.ec.write(ADDR_COMPAT_SWITCH, 1);
-                let _ = self.ec.write(ADDR_COMPAT_CTRL, 0);
+                let cur_c5 = self.ec.read(ADDR_EFFECT_SUB)?;
+                self.ec.write(ADDR_EFFECT_SUB, cur_c5 & 0xF8)?;
+                self.ec.write(ADDR_RGB_R, 0)?;
+                self.ec.write(ADDR_RGB_G, 0)?;
+                self.ec.write(ADDR_RGB_B, 0)?;
 
-                self.trigger_hardware_latch(true);
+                self.trigger_hardware_latch(true)?;
             }
             RgbEffectMode::Breathing => {
                 let breathing_idx = Self::rgb_to_breathing_index(r, g, b);
@@ -215,37 +216,32 @@ impl RgbKeyboard {
                 let _ = fs::write(Self::SYSFS_MULTI_INTENSITY, format!("{} {} {}\n", br, bg, bb));
                 let _ = fs::write(Self::SYSFS_BRIGHTNESS, format!("{}\n", kernel_bri));
 
-                let cur_67 = self.ec.read(ADDR_TRIGGER_BYTE).unwrap_or(0);
+                let cur_67 = self.ec.read(ADDR_TRIGGER_BYTE)?;
                 if (cur_67 & FLAG_RAINBOW_MODE) != 0 {
-                    let _ = self.ec.write(ADDR_TRIGGER_BYTE, cur_67 & 0x5E);
+                    self.ec.write(ADDR_TRIGGER_BYTE, cur_67 & 0x5E)?;
                 }
 
-                let cur_c5 = self.ec.read(ADDR_EFFECT_SUB).unwrap_or(0);
+                let cur_c5 = self.ec.read(ADDR_EFFECT_SUB)?;
                 let base_c5 = cur_c5 & 0xF8;
                 if (cur_c5 & 0x07) != 0 && (cur_c5 & 0x07) != breathing_idx {
-                    let _ = self.ec.write(ADDR_EFFECT_SUB, base_c5);
+                    self.ec.write(ADDR_EFFECT_SUB, base_c5)?;
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
-                let _ = self.ec.write(ADDR_EFFECT_SUB, base_c5 | breathing_idx);
+                self.ec.write(ADDR_EFFECT_SUB, base_c5 | breathing_idx)?;
             }
             RgbEffectMode::Static => {
                 let _ = fs::write(Self::SYSFS_RAINBOW, "0\n");
                 let _ = fs::write(Self::SYSFS_MULTI_INTENSITY, format!("{} {} {}\n", r, g, b));
                 let _ = fs::write(Self::SYSFS_BRIGHTNESS, format!("{}\n", kernel_bri));
 
-                let cur_c5 = self.ec.read(ADDR_EFFECT_SUB).unwrap_or(0);
-                let _ = self.ec.write(ADDR_EFFECT_SUB, cur_c5 & 0xF8);
+                let cur_c5 = self.ec.read(ADDR_EFFECT_SUB)?;
+                self.ec.write(ADDR_EFFECT_SUB, cur_c5 & 0xF8)?;
 
-                let _ = self.ec.write(ADDR_RGB_R, level_r);
-                let _ = self.ec.write(ADDR_RGB_G, level_g);
-                let _ = self.ec.write(ADDR_RGB_B, level_b);
-                let _ = self.ec.write(ADDR_COMPAT_SWITCH, 1);
-                let _ = self.ec.write(ADDR_COMPAT_CTRL, 0);
-                let _ = self.ec.write(ADDR_COMPAT_R, level_r);
-                let _ = self.ec.write(ADDR_COMPAT_G, level_g);
-                let _ = self.ec.write(ADDR_COMPAT_B, level_b);
+                self.ec.write(ADDR_RGB_R, level_r)?;
+                self.ec.write(ADDR_RGB_G, level_g)?;
+                self.ec.write(ADDR_RGB_B, level_b)?;
 
-                self.trigger_hardware_latch(false);
+                self.trigger_hardware_latch(false)?;
             }
         }
         Ok(())
@@ -290,27 +286,22 @@ impl RgbKeyboard {
             let _ = fs::write(Self::SYSFS_MULTI_INTENSITY, "0 0 0\n");
             let _ = fs::write(Self::SYSFS_RAINBOW, "0\n");
 
-            let _ = self.ec.write(ADDR_AP_OEM, FLAG_AP_OEM_ONLINE);
+            self.ec.write(ADDR_AP_OEM, FLAG_AP_OEM_ONLINE)?;
 
-            let cur_8c = self.ec.read(ADDR_SINGLEKBL_ENABLE).unwrap_or(0);
-            let _ = self.ec.write(ADDR_SINGLEKBL_ENABLE, (cur_8c & 0x0D) | 0x02);
+            let cur_8c = self.ec.read(ADDR_SINGLEKBL_ENABLE)?;
+            self.ec.write(ADDR_SINGLEKBL_ENABLE, (cur_8c & 0x0D) | 0x02)?;
 
-            let cur_ab = self.ec.read(ADDR_BRIGHTNESS_MODE).unwrap_or(0);
-            let _ = self.ec.write(ADDR_BRIGHTNESS_MODE, cur_ab & 0x1F);
+            let cur_ab = self.ec.read(ADDR_BRIGHTNESS_MODE)?;
+            self.ec.write(ADDR_BRIGHTNESS_MODE, cur_ab & 0x1F)?;
 
-            let cur_c5 = self.ec.read(ADDR_EFFECT_SUB).unwrap_or(0);
-            let _ = self.ec.write(ADDR_EFFECT_SUB, cur_c5 & 0xF8);
+            let cur_c5 = self.ec.read(ADDR_EFFECT_SUB)?;
+            self.ec.write(ADDR_EFFECT_SUB, cur_c5 & 0xF8)?;
 
-            let _ = self.ec.write(ADDR_RGB_R, 0);
-            let _ = self.ec.write(ADDR_RGB_G, 0);
-            let _ = self.ec.write(ADDR_RGB_B, 0);
-            let _ = self.ec.write(ADDR_COMPAT_SWITCH, 0);
-            let _ = self.ec.write(ADDR_COMPAT_CTRL, 4);
-            let _ = self.ec.write(ADDR_COMPAT_R, 0);
-            let _ = self.ec.write(ADDR_COMPAT_G, 0);
-            let _ = self.ec.write(ADDR_COMPAT_B, 0);
+            self.ec.write(ADDR_RGB_R, 0)?;
+            self.ec.write(ADDR_RGB_G, 0)?;
+            self.ec.write(ADDR_RGB_B, 0)?;
 
-            self.trigger_hardware_latch(false);
+            self.trigger_hardware_latch(false)?;
 
             let msg = "已关闭键盘背光".to_string();
             crate::log_debug!("[RGB背光] {}", msg);

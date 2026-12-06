@@ -43,12 +43,12 @@ watch(() => props.errorMessage, (val) => {
   max-width: 400px;
   padding: 10px 14px;
   border-radius: var(--radius-md);
-  background: rgba(30, 12, 16, 0.78);
+  background: var(--toast-bg);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(248, 113, 113, 0.48);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
-  color: #fee2e2;
+  border: 1px solid var(--toast-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+  color: var(--toast-text);
   display: flex;
   align-items: center;
   gap: 10px;
@@ -68,7 +68,7 @@ watch(() => props.errorMessage, (val) => {
 }
 
 .toast-icon {
-  color: #f87171;
+  color: var(--color-danger);
   flex-shrink: 0;
 }
 
@@ -83,11 +83,11 @@ watch(() => props.errorMessage, (val) => {
   border-radius: 6px;
   display: grid;
   place-items: center;
-  color: rgba(254, 226, 226, 0.75);
+  color: var(--toast-close);
 }
 
 .toast-close:hover {
-  background: rgba(255, 255, 255, 0.12);
-  color: #ffffff;
+  background: var(--toast-close-hover-bg);
+  color: var(--toast-close-hover-text);
 }
 </style>

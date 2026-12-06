@@ -35,10 +35,12 @@ mkdir -p \
     "$PKG_DIR/DEBIAN" \
     "$PKG_DIR/usr/bin" \
     "$PKG_DIR/usr/lib/systemd/system" \
+    "$PKG_DIR/usr/share/polkit-1/actions" \
     "$PKG_DIR/usr/share/applications" \
     "$PKG_DIR/usr/share/icons/hicolor/32x32/apps" \
     "$PKG_DIR/usr/share/icons/hicolor/64x64/apps" \
     "$PKG_DIR/usr/share/icons/hicolor/128x128/apps" \
+    "$PKG_DIR/usr/share/icons/hicolor/256x256/apps" \
     "$PKG_DIR/usr/share/icons/hicolor/scalable/apps"
 
 if [ ! -f "target/release/rmechrevo" ] || [ ! -f "target/release/rmechrevo-daemon" ]; then
@@ -48,10 +50,12 @@ fi
 install -m 755 target/release/rmechrevo "$PKG_DIR/usr/bin/rmechrevo"
 install -m 755 target/release/rmechrevo-daemon "$PKG_DIR/usr/bin/rmechrevo-daemon"
 install -m 644 packaging/linux/rmechrevo-daemon.service "$PKG_DIR/usr/lib/systemd/system/rmechrevo-daemon.service"
+install -m 644 packaging/linux/com.rmechrevo.policy "$PKG_DIR/usr/share/polkit-1/actions/com.rmechrevo.policy"
 install -m 644 packaging/linux/rmechrevo.desktop "$PKG_DIR/usr/share/applications/rmechrevo.desktop"
 install -m 644 icons/32x32.png "$PKG_DIR/usr/share/icons/hicolor/32x32/apps/rmechrevo.png"
 install -m 644 icons/64x64.png "$PKG_DIR/usr/share/icons/hicolor/64x64/apps/rmechrevo.png"
 install -m 644 icons/128x128.png "$PKG_DIR/usr/share/icons/hicolor/128x128/apps/rmechrevo.png"
+install -m 644 icons/128x128@2x.png "$PKG_DIR/usr/share/icons/hicolor/256x256/apps/rmechrevo.png"
 install -m 644 icons/icon.svg "$PKG_DIR/usr/share/icons/hicolor/scalable/apps/rmechrevo.svg"
 
 INSTALLED_SIZE="$(du -sk "$PKG_DIR/usr" | cut -f1)"
@@ -144,6 +148,18 @@ STATE_DAEMON="/run/rmechrevo-daemon.was_running"
 STATE_GUI="/run/rmechrevo-gui.was_running"
 
 if [ "$1" = "configure" ]; then
+    getent group rmechrevo >/dev/null || groupadd --system rmechrevo
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id "$SUDO_USER" >/dev/null 2>&1; then
+        usermod -aG rmechrevo "$SUDO_USER" >/dev/null 2>&1 || true
+    fi
+    if command -v loginctl >/dev/null 2>&1; then
+        for _user in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | sort -u); do
+            if [ -n "$_user" ] && [ "$_user" != "root" ] && id "$_user" >/dev/null 2>&1; then
+                usermod -aG rmechrevo "$_user" >/dev/null 2>&1 || true
+            fi
+        done
+    fi
+
     systemctl daemon-reload >/dev/null 2>&1 || true
 
     if [ -f "$STATE_DAEMON" ]; then
@@ -164,7 +180,7 @@ if [ "$1" = "configure" ]; then
     fi
 
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true
-    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q /usr/share/icons/hicolor || true
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t -q /usr/share/icons/hicolor || true
 fi
 
 exit 0

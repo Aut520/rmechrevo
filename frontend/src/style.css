@@ -118,7 +118,7 @@ button:disabled {
 
 .app-main::-webkit-scrollbar-thumb,
 .drawer-scroll::-webkit-scrollbar-thumb {
-  background: rgba(var(--glass-rgb), 0.25);
+  background: var(--scrollbar-thumb);
   border-radius: 999px;
 }
 
@@ -311,7 +311,8 @@ button:disabled {
 }
 
 .pill-switch button.danger.active {
-  background: rgba(248, 113, 113, 0.22);
+  background: rgba(248, 113, 113, 0.2);
+  color: var(--color-danger);
   box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.55);
 }
 
@@ -319,7 +320,7 @@ button:disabled {
   width: 100%;
   height: 5px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.16);
+  background: var(--track-bg);
   appearance: none;
   -webkit-appearance: none;
   outline: none;

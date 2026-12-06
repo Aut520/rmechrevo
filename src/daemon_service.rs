@@ -8,21 +8,51 @@ use crate::drivers::{DriverManager, DriverStatus};
 use crate::gpu_mode::{GpuModeManager, GpuOutputMode};
 use crate::hibernate::HibernateManager;
 use crate::hotkeys::{HotkeyListener, HotkeyStatus};
-use crate::ipc::{IpcCommand, IpcEvent, IPC_SOCKET_PATH};
+use crate::ipc::{IpcCommand, IpcEvent, IPC_MAX_LINE_BYTES, IPC_SOCKET_DIR, IPC_SOCKET_PATH};
 use crate::profile::{PerformanceMode, ProfileManager};
 use crate::rgb::{RgbEffectMode, RgbKeyboard};
 use crate::switches::LaptopSwitches;
 use crate::tuning::{CustomTuningConfig, TuningManager};
+use std::ffi::{CStr, CString};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 static ACTIVE_CONFIG: OnceLock<Arc<Mutex<crate::config::AppConfig>>> = OnceLock::new();
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_exit_signal(_sig: libc::c_int) {
+    request_shutdown();
+}
+
+pub fn run_daemon_entrypoint() -> Result<(), Box<dyn std::error::Error>> {
+    crate::logger::init_log_level();
+    let is_root = unsafe { libc::geteuid() == 0 };
+    if !is_root {
+        eprintln!("错误：rmechrevo-daemon 需要 root 权限运行 (sudo systemctl start rmechrevo-daemon)");
+        std::process::exit(1);
+    }
+
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    unsafe {
+        libc::signal(libc::SIGINT, handle_exit_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handle_exit_signal as *const () as libc::sighandler_t);
+    }
+
+    run_daemon_server()
+}
 
 pub fn flush_pending_config() {
     if let Some(cfg_arc) = ACTIVE_CONFIG.get() {
@@ -30,6 +60,292 @@ pub fn flush_pending_config() {
             let _ = cfg.save_if_dirty();
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct PeerCred {
+    pid: libc::pid_t,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+}
+
+fn get_peer_cred(stream: &UnixStream) -> Option<PeerCred> {
+    let mut ucred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut ucred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if ret == 0 && len as usize == std::mem::size_of::<libc::ucred>() {
+        Some(PeerCred {
+            pid: ucred.pid,
+            uid: ucred.uid,
+            gid: ucred.gid,
+        })
+    } else {
+        None
+    }
+}
+
+fn lookup_group_gid(name: &str) -> Option<libc::gid_t> {
+    let c_name = CString::new(name).ok()?;
+    unsafe {
+        let grp = libc::getgrnam(c_name.as_ptr());
+        if grp.is_null() {
+            None
+        } else {
+            Some((*grp).gr_gid)
+        }
+    }
+}
+
+fn user_in_groups(uid: libc::uid_t, primary_gid: libc::gid_t, group_names: &[&str]) -> bool {
+    let target_gids: Vec<libc::gid_t> = group_names
+        .iter()
+        .filter_map(|name| lookup_group_gid(name))
+        .collect();
+    if target_gids.is_empty() {
+        return false;
+    }
+    if target_gids.contains(&primary_gid) {
+        return true;
+    }
+
+    let username = unsafe {
+        let pwd = libc::getpwuid(uid);
+        if pwd.is_null() || (*pwd).pw_name.is_null() {
+            return false;
+        }
+        CStr::from_ptr((*pwd).pw_name).to_owned()
+    };
+
+    let mut ngroups: libc::c_int = 32;
+    let mut groups: Vec<libc::gid_t> = vec![0; ngroups as usize];
+    let ret = unsafe {
+        libc::getgrouplist(
+            username.as_ptr(),
+            primary_gid,
+            groups.as_mut_ptr(),
+            &mut ngroups,
+        )
+    };
+    if ret == -1 && ngroups > 0 {
+        groups.resize(ngroups as usize, 0);
+        let ret2 = unsafe {
+            libc::getgrouplist(
+                username.as_ptr(),
+                primary_gid,
+                groups.as_mut_ptr(),
+                &mut ngroups,
+            )
+        };
+        if ret2 < 0 {
+            return false;
+        }
+    } else if ret < 0 {
+        return false;
+    }
+
+    let count = (ngroups.max(0) as usize).min(groups.len());
+    groups[..count].iter().any(|g| target_gids.contains(g))
+}
+
+fn is_connection_authorized(cred: PeerCred) -> bool {
+    if cred.uid == 0 {
+        return true;
+    }
+    if cred.uid < 1000 || cred.uid == 65534 {
+        return false;
+    }
+    let runtime_dir = format!("/run/user/{}", cred.uid);
+    if Path::new(&runtime_dir).exists() {
+        return true;
+    }
+    user_in_groups(cred.uid, cred.gid, &["rmechrevo", "sudo", "wheel"])
+}
+
+fn read_proc_start_time(pid: libc::pid_t) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let rparen = stat.rfind(')')?;
+    let after = stat.get(rparen + 1..)?;
+    after.split_whitespace().nth(19).map(|s| s.to_string())
+}
+
+fn authorize_privileged(cred: PeerCred) -> Result<(), String> {
+    if cred.uid == 0 {
+        return Ok(());
+    }
+    let start_time = read_proc_start_time(cred.pid).unwrap_or_else(|| "0".to_string());
+    let proc_spec = format!("{},{},{}", cred.pid, start_time, cred.uid);
+    match Command::new("pkcheck")
+        .args([
+            "--action-id",
+            "com.rmechrevo.system-admin",
+            "--process",
+            &proc_spec,
+            "--allow-user-interaction",
+        ])
+        .output()
+    {
+        Ok(out) => {
+            if out.status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let missing_action = stderr.contains("not registered")
+                || stderr.contains("does not exist")
+                || stderr.contains("No such")
+                || out.status.code() == Some(127);
+            if missing_action && user_in_groups(cred.uid, cred.gid, &["sudo", "wheel", "adm", "rmechrevo"]) {
+                return Ok(());
+            }
+            Err("Polkit 权限校验未通过，已拒绝执行系统级操作".to_string())
+        }
+        Err(_) => {
+            if user_in_groups(cred.uid, cred.gid, &["sudo", "wheel", "adm", "rmechrevo"]) {
+                Ok(())
+            } else {
+                Err("权限不足，仅管理员组成员可执行该系统级操作".to_string())
+            }
+        }
+    }
+}
+
+fn send_to_client(stream: &mut UnixStream, event: &IpcEvent) {
+    if let Ok(json_str) = serde_json::to_string(event) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+        let _ = stream.write_all(format!("{}\n", json_str).as_bytes());
+    }
+}
+
+fn validate_custom_tuning(cfg: &CustomTuningConfig) -> Result<(), String> {
+    if !(35..=140).contains(&cfg.cpu_pl1) {
+        return Err(format!("CPU PL1 超出有效范围 (35..=140): {}", cfg.cpu_pl1));
+    }
+    if !(35..=140).contains(&cfg.cpu_pl2) {
+        return Err(format!("CPU PL2 超出有效范围 (35..=140): {}", cfg.cpu_pl2));
+    }
+    if !(35..=215).contains(&cfg.cpu_pl4) {
+        return Err(format!("CPU PL4 超出有效范围 (35..=215): {}", cfg.cpu_pl4));
+    }
+    if !(-500..=500).contains(&cfg.gpu_core_offset) {
+        return Err(format!("GPU 核心频率偏移超出有效范围 (-500..=500): {}", cfg.gpu_core_offset));
+    }
+    if !(-1000..=1500).contains(&cfg.gpu_mem_offset) {
+        return Err(format!("GPU 显存频率偏移超出有效范围 (-1000..=1500): {}", cfg.gpu_mem_offset));
+    }
+    if !(0..=25).contains(&cfg.gpu_dynamic_boost) {
+        return Err(format!("GPU 动态加速超出有效范围 (0..=25): {}", cfg.gpu_dynamic_boost));
+    }
+    if !(20..=100).contains(&cfg.fan_left_duty) {
+        return Err(format!("左风扇转速超出有效范围 (20..=100): {}", cfg.fan_left_duty));
+    }
+    if !(20..=100).contains(&cfg.fan_right_duty) {
+        return Err(format!("右风扇转速超出有效范围 (20..=100): {}", cfg.fan_right_duty));
+    }
+    Ok(())
+}
+
+fn start_hotkey_listener(
+    clients: Arc<Mutex<Vec<UnixStream>>>,
+    current_mode: Arc<Mutex<PerformanceMode>>,
+    fan_boost: Arc<Mutex<bool>>,
+    turbo_sub_mode: Arc<Mutex<i32>>,
+    custom_mode_enabled: Arc<Mutex<bool>>,
+    app_config_storage: Arc<Mutex<crate::config::AppConfig>>,
+    profile_mgr: Arc<ProfileManager>,
+    tuning_mgr: Arc<TuningManager>,
+) -> HotkeyStatus {
+    let (_listener, status) = HotkeyListener::start(move || {
+        let (old_mode, was_custom, was_rage, next_mode) = {
+            let m = current_mode.lock().unwrap();
+            let prev = *m;
+            let cur_hw = profile_mgr.get_current_mode();
+            let next = cur_hw.next();
+            (prev, prev == PerformanceMode::Custom, prev == PerformanceMode::Rage, next)
+        };
+
+        if was_custom {
+            let _ = tuning_mgr.enable_custom_mode(false);
+        }
+        if was_rage && next_mode != PerformanceMode::Rage {
+            let _ = tuning_mgr.set_silent_turbo(false);
+        }
+
+        crate::log_debug!("[物理按键] 切换模式 -> {}", next_mode.name());
+        match profile_mgr.apply_mode(next_mode) {
+            Ok(msg) => {
+                {
+                    let mut m = current_mode.lock().unwrap();
+                    *m = next_mode;
+                }
+                if was_custom {
+                    *custom_mode_enabled.lock().unwrap() = false;
+                }
+                if next_mode != PerformanceMode::Rage {
+                    *turbo_sub_mode.lock().unwrap() = 1;
+                }
+                let was_boost = {
+                    let mut fb = fan_boost.lock().unwrap();
+                    let prev = *fb;
+                    *fb = false;
+                    prev
+                };
+                {
+                    let mut cfg = app_config_storage.lock().unwrap();
+                    cfg.performance_mode = next_mode.to_i32();
+                    cfg.fan_boost = false;
+                    if next_mode != PerformanceMode::Rage {
+                        cfg.turbo_sub_mode = 1;
+                    }
+                    cfg.mark_dirty();
+                }
+
+                broadcast_event(
+                    &clients,
+                    &IpcEvent::ModeChanged {
+                        success: true,
+                        mode: next_mode.to_i32(),
+                        mode_name: next_mode.name().to_string(),
+                        source: "机身物理按键".to_string(),
+                        result: msg,
+                    },
+                );
+                if was_boost {
+                    broadcast_event(
+                        &clients,
+                        &IpcEvent::FanBoostChanged {
+                            success: true,
+                            enabled: false,
+                            message: "切换性能模式，暴风强冷已退出".into(),
+                        },
+                    );
+                }
+            }
+            Err(e) => {
+                broadcast_event(
+                    &clients,
+                    &IpcEvent::ModeChanged {
+                        success: false,
+                        mode: old_mode.to_i32(),
+                        mode_name: old_mode.name().to_string(),
+                        source: "机身物理按键".to_string(),
+                        result: e,
+                    },
+                );
+            }
+        }
+    });
+    status
 }
 
 pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
@@ -42,33 +358,77 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
     let tuning_mgr = Arc::new(TuningManager::new());
     let rgb_mgr = Arc::new(RgbKeyboard::new());
 
-    let current_mode = Arc::new(Mutex::new(PerformanceMode::from_i32(saved_cfg.performance_mode)));
-    let fan_boost = Arc::new(Mutex::new(false));
+    let init_mode = PerformanceMode::from_i32(saved_cfg.performance_mode);
+    let current_mode = Arc::new(Mutex::new(init_mode));
     let turbo_sub_mode = Arc::new(Mutex::new(saved_cfg.turbo_sub_mode));
-    let custom_mode_enabled = Arc::new(Mutex::new(saved_cfg.performance_mode == PerformanceMode::Custom.to_i32()));
+    let custom_mode_enabled = Arc::new(Mutex::new(init_mode == PerformanceMode::Custom));
     let rgb_power = Arc::new(Mutex::new(saved_cfg.rgb_power));
     let rgb_color = Arc::new(Mutex::new((saved_cfg.rgb_r, saved_cfg.rgb_g, saved_cfg.rgb_b)));
     let rgb_brightness = Arc::new(Mutex::new(saved_cfg.rgb_brightness));
     let rgb_effect_mode = Arc::new(Mutex::new(saved_cfg.rgb_effect_mode));
     let battery_mode = Arc::new(Mutex::new(BatteryLimitMode::from_i32(saved_cfg.battery_limit_mode)));
     let custom_tuning = Arc::new(Mutex::new(saved_cfg.custom_tuning.clone()));
+    DriverManager::load_kernel_modules();
     let driver_status = Arc::new(Mutex::new(DriverManager::check_status()));
+    let init_cur_gpu = GpuModeManager::detect_current_mode();
+    let init_nvram_gpu = GpuModeManager::detect_nvram_mode();
+    let init_pending_gpu = if init_cur_gpu != GpuOutputMode::Unknown
+        && init_nvram_gpu != GpuOutputMode::Unknown
+        && init_cur_gpu != init_nvram_gpu
+    {
+        Some(init_nvram_gpu.name().to_string())
+    } else {
+        None
+    };
+    let pending_gpu_mode: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(init_pending_gpu));
     let app_config_storage = Arc::new(Mutex::new(saved_cfg.clone()));
     let _ = ACTIVE_CONFIG.set(Arc::clone(&app_config_storage));
     let clients: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
 
+    fs::create_dir_all(IPC_SOCKET_DIR)?;
     if Path::new(IPC_SOCKET_PATH).exists() {
         let _ = fs::remove_file(IPC_SOCKET_PATH);
     }
 
+    let socket_gid = lookup_group_gid("sudo")
+        .or_else(|| lookup_group_gid("wheel"))
+        .or_else(|| lookup_group_gid("rmechrevo"));
+
+    if let Some(gid) = socket_gid {
+        if let Ok(c_dir) = CString::new(IPC_SOCKET_DIR) {
+            unsafe {
+                libc::chown(c_dir.as_ptr(), 0, gid);
+            }
+        }
+        fs::set_permissions(IPC_SOCKET_DIR, fs::Permissions::from_mode(0o750))?;
+    } else {
+        fs::set_permissions(IPC_SOCKET_DIR, fs::Permissions::from_mode(0o700))?;
+    }
+
     let listener = UnixListener::bind(IPC_SOCKET_PATH)?;
-    fs::set_permissions(IPC_SOCKET_PATH, fs::Permissions::from_mode(0o666))?;
+    if let Some(gid) = socket_gid {
+        if let Ok(c_path) = CString::new(IPC_SOCKET_PATH) {
+            unsafe {
+                libc::chown(c_path.as_ptr(), 0, gid);
+            }
+        }
+        fs::set_permissions(IPC_SOCKET_PATH, fs::Permissions::from_mode(0o660))?;
+    } else {
+        fs::set_permissions(IPC_SOCKET_PATH, fs::Permissions::from_mode(0o600))?;
+    }
+    listener.set_nonblocking(true)?;
     crate::log_info!("[Daemon] IPC 就绪: {}", IPC_SOCKET_PATH);
 
     let cfg_for_timer = Arc::clone(&app_config_storage);
     thread::spawn(move || {
         loop {
+            if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                break;
+            }
             thread::sleep(Duration::from_secs(5));
+            if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                break;
+            }
             if let Ok(cfg) = cfg_for_timer.lock() {
                 let _ = cfg.save_if_dirty();
             }
@@ -86,7 +446,6 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 控制台初始化握手：通知 EC 软件在线 (0x0741 写入 0x01)
     {
         use crate::ec::{EcInterface, registers};
         let ec = EcInterface::new();
@@ -103,7 +462,6 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
         saved_cfg.rgb_brightness,
         saved_cfg.rgb_effect_mode,
     );
-    let init_mode = PerformanceMode::from_i32(saved_cfg.performance_mode);
     if init_mode == PerformanceMode::Custom {
         let _ = tuning_mgr.set_silent_turbo(false);
         let _ = tuning_mgr.apply_tuning(&saved_cfg.custom_tuning);
@@ -117,68 +475,19 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
     let _ = LaptopSwitches::set_touchpad_disabled(saved_cfg.touchpad_disabled);
     let _ = BatteryManager::set_limit(BatteryLimitMode::from_i32(saved_cfg.battery_limit_mode));
 
-    let clients_for_hotkey = Arc::clone(&clients);
-    let mode_for_hotkey = Arc::clone(&current_mode);
-    let fan_for_hotkey = Arc::clone(&fan_boost);
-    let custom_for_hotkey = Arc::clone(&custom_mode_enabled);
-    let cfg_for_hotkey = Arc::clone(&app_config_storage);
-    let profile_mgr_hotkey = Arc::clone(&profile_mgr);
-    let tuning_mgr_hotkey = Arc::clone(&tuning_mgr);
+    let fan_boost = Arc::new(Mutex::new(profile_mgr.get_fan_boost_status().unwrap_or(false)));
 
-    let (_hotkey_listener, hotkey_status) = HotkeyListener::start(move || {
-        let (was_custom, next_mode) = {
-            let mut m = mode_for_hotkey.lock().unwrap();
-            let prev_custom = *m == PerformanceMode::Custom;
-            let cur_hw = profile_mgr_hotkey.get_current_mode();
-            let next = cur_hw.next();
-            *m = next;
-            (prev_custom, next)
-        };
-
-        if was_custom {
-            *custom_for_hotkey.lock().unwrap() = false;
-            let _ = tuning_mgr_hotkey.enable_custom_mode(false);
-        }
-
-        let was_boost = {
-            let mut fb = fan_for_hotkey.lock().unwrap();
-            let prev = *fb;
-            *fb = false;
-            prev
-        };
-
-        {
-            let mut cfg = cfg_for_hotkey.lock().unwrap();
-            cfg.performance_mode = next_mode.to_i32();
-            cfg.fan_boost = false;
-            cfg.mark_dirty();
-        }
-
-        crate::log_debug!("[物理按键] 切换模式 -> {}", next_mode.name());
-        let result_msg = match profile_mgr_hotkey.apply_mode(next_mode) {
-            Ok(msg) => msg,
-            Err(e) => e,
-        };
-
-        broadcast_event(
-            &clients_for_hotkey,
-            &IpcEvent::ModeChanged {
-                mode: next_mode.to_i32(),
-                mode_name: next_mode.name().to_string(),
-                source: "机身物理按键".to_string(),
-                result: result_msg,
-            },
-        );
-        if was_boost {
-            broadcast_event(
-                &clients_for_hotkey,
-                &IpcEvent::FanBoostChanged {
-                    enabled: false,
-                    message: "切换性能模式，暴风强冷已退出".into(),
-                },
-            );
-        }
-    });
+    let hotkey_status = start_hotkey_listener(
+        Arc::clone(&clients),
+        Arc::clone(&current_mode),
+        Arc::clone(&fan_boost),
+        Arc::clone(&turbo_sub_mode),
+        Arc::clone(&custom_mode_enabled),
+        Arc::clone(&app_config_storage),
+        Arc::clone(&profile_mgr),
+        Arc::clone(&tuning_mgr),
+    );
+    let hotkey_connected = Arc::new(AtomicBool::new(matches!(hotkey_status, HotkeyStatus::Connected(_))));
 
     match &hotkey_status {
         HotkeyStatus::Connected(p) => crate::log_debug!("[物理按键] 已成功挂钩物理输入设备: {:?}", p),
@@ -191,10 +500,22 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
     crate::log_debug!("[硬件补丁] ACPI 睡眠修复状态: {}", AcpiPatchManager::check_status().message);
     crate::log_debug!("[守护进程] 等待桌面 GUI 控制台连接...\n");
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(mut stream) => {
-                crate::log_debug!("[IPC 连接] 收到桌面 GUI 客户端接入");
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            break;
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let Some(cred) = get_peer_cred(&stream) else {
+                    continue;
+                };
+                if !is_connection_authorized(cred) {
+                    crate::log_error!("[IPC 安全] 拒绝未授权连接: uid={}, pid={}", cred.uid, cred.pid);
+                    continue;
+                }
+
+                crate::log_debug!("[IPC 连接] 收到桌面 GUI 客户端接入 (uid={}, pid={})", cred.uid, cred.pid);
 
                 let cur_mode = *current_mode.lock().unwrap();
                 let is_boost = *fan_boost.lock().unwrap();
@@ -206,8 +527,9 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                 let bat_m = *battery_mode.lock().unwrap();
                 let tuning_val = custom_tuning.lock().unwrap().clone();
                 let ds_val = driver_status.lock().unwrap().clone();
-
                 let is_custom_on = *custom_mode_enabled.lock().unwrap();
+                let cur_gpu = GpuModeManager::detect_current_mode();
+                let pending_gpu = pending_gpu_mode.lock().unwrap().clone();
 
                 let initial_status = IpcEvent::FullStatus {
                     mode: cur_mode.to_i32(),
@@ -226,14 +548,14 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                     battery_limit_mode: bat_m.to_i32(),
                     battery_info: BatteryManager::get_battery_info(bat_m),
                     tuning: tuning_val,
-                    gpu_mode: GpuModeManager::detect_current_mode().name().to_string(),
+                    gpu_mode: cur_gpu.name().to_string(),
+                    gpu_mode_code: cur_gpu.code().to_string(),
+                    pending_gpu_mode: pending_gpu,
                     driver_status: ds_val,
                     acpi_patch_status: AcpiPatchManager::check_status(),
                     hibernate_status: HibernateManager::check_status(),
                 };
-                if let Ok(json) = serde_json::to_string(&initial_status) {
-                    let _ = stream.write_all(format!("{}\n", json).as_bytes());
-                }
+                send_to_client(&mut stream, &initial_status);
 
                 let mut client_list = clients.lock().unwrap();
                 let stream_clone = match stream.try_clone() {
@@ -255,6 +577,8 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                 let bat_m_worker = Arc::clone(&battery_mode);
                 let tuning_for_worker = Arc::clone(&custom_tuning);
                 let ds_for_worker = Arc::clone(&driver_status);
+                let pending_gpu_worker = Arc::clone(&pending_gpu_mode);
+                let hotkey_conn_worker = Arc::clone(&hotkey_connected);
                 let cfg_for_worker = Arc::clone(&app_config_storage);
                 let profile_mgr_worker = Arc::clone(&profile_mgr);
                 let tuning_mgr_worker = Arc::clone(&tuning_mgr);
@@ -263,6 +587,7 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                 thread::spawn(move || {
                     handle_client(
                         stream,
+                        cred,
                         clients_for_worker,
                         mode_for_worker,
                         fan_for_worker,
@@ -275,6 +600,8 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                         bat_m_worker,
                         tuning_for_worker,
                         ds_for_worker,
+                        pending_gpu_worker,
+                        hotkey_conn_worker,
                         cfg_for_worker,
                         profile_mgr_worker,
                         tuning_mgr_worker,
@@ -282,15 +609,26 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 });
             }
-            Err(e) => crate::log_error!("[IPC 错误] 接收客户端连接失败: {}", e),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                crate::log_error!("[IPC 错误] 接收客户端连接失败: {}", e);
+                thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 
+    flush_pending_config();
+    restore_hardware_independent_mode();
+    let _ = fs::remove_file(IPC_SOCKET_PATH);
+    crate::log_info!("[Daemon] 硬件脱机还原完毕，守护服务退出");
     Ok(())
 }
 
 fn handle_client(
     stream: UnixStream,
+    cred: PeerCred,
     clients: Arc<Mutex<Vec<UnixStream>>>,
     current_mode: Arc<Mutex<PerformanceMode>>,
     fan_boost: Arc<Mutex<bool>>,
@@ -303,583 +641,1134 @@ fn handle_client(
     battery_mode: Arc<Mutex<BatteryLimitMode>>,
     custom_tuning: Arc<Mutex<CustomTuningConfig>>,
     driver_status: Arc<Mutex<DriverStatus>>,
+    pending_gpu_mode: Arc<Mutex<Option<String>>>,
+    hotkey_connected: Arc<AtomicBool>,
     app_config_storage: Arc<Mutex<crate::config::AppConfig>>,
     profile_mgr: Arc<ProfileManager>,
     tuning_mgr: Arc<TuningManager>,
     rgb_mgr: Arc<RgbKeyboard>,
 ) {
-    let reader = BufReader::new(stream);
-    for line in reader.lines().flatten() {
-        if let Ok(cmd) = serde_json::from_str::<IpcCommand>(&line) {
-            match cmd {
-                IpcCommand::SetMode { mode } => {
-                    let new_mode = PerformanceMode::from_i32(mode);
-                    let was_boost = {
-                        let mut m = current_mode.lock().unwrap();
-                        *m = new_mode;
-                        let mut fb = fan_boost.lock().unwrap();
-                        let prev_fb = *fb;
-                        *fb = false;
-                        if new_mode != PerformanceMode::Rage {
-                            *turbo_sub_mode.lock().unwrap() = 1;
-                            let _ = tuning_mgr.set_silent_turbo(false);
-                        }
-                        prev_fb
-                    };
+    let mut reply_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
 
-                    let is_custom = new_mode == PerformanceMode::Custom;
-                    let was_custom = {
-                        let mut cme = custom_mode_enabled.lock().unwrap();
-                        let prev = *cme;
-                        *cme = is_custom;
-                        prev
-                    };
+    loop {
+        line.clear();
+        let bytes_read = match (&mut reader).take(IPC_MAX_LINE_BYTES as u64).read_line(&mut line) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if bytes_read == 0 {
+            break;
+        }
+        if bytes_read >= IPC_MAX_LINE_BYTES && !line.ends_with('\n') {
+            let mut discard = String::new();
+            let _ = reader.read_line(&mut discard);
+            send_to_client(
+                &mut reply_stream,
+                &IpcEvent::Error {
+                    action: "IPC".to_string(),
+                    message: format!("单行指令超过最大长度限制 ({} 字节)", IPC_MAX_LINE_BYTES),
+                },
+            );
+            continue;
+        }
 
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.performance_mode = new_mode.to_i32();
-                        cfg.fan_boost = false;
-                        if new_mode != PerformanceMode::Rage {
-                            cfg.turbo_sub_mode = 1;
-                        }
-                        cfg.mark_dirty();
-                    }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
 
-                    crate::log_debug!("[面板指令] 切换性能模式 -> {}", new_mode.name());
-                    let result_msg = if is_custom {
-                        let tuning_cfg = custom_tuning.lock().unwrap().clone();
-                        let _ = tuning_mgr.apply_tuning(&tuning_cfg);
-                        match profile_mgr.apply_mode(PerformanceMode::Custom) {
-                            Ok(msg) => msg,
-                            Err(e) => e,
-                        }
-                    } else {
-                        if was_custom {
-                            let _ = tuning_mgr.enable_custom_mode(false);
-                        }
-                        match profile_mgr.apply_mode(new_mode) {
-                            Ok(msg) => msg,
-                            Err(e) => e,
-                        }
-                    };
+        let cmd = match serde_json::from_str::<IpcCommand>(trimmed) {
+            Ok(c) => c,
+            Err(e) => {
+                send_to_client(
+                    &mut reply_stream,
+                    &IpcEvent::Error {
+                        action: "IPC".to_string(),
+                        message: format!("指令格式错误: {}", e),
+                    },
+                );
+                continue;
+            }
+        };
 
-                    broadcast_event(
-                        &clients,
-                        &IpcEvent::ModeChanged {
-                            mode: new_mode.to_i32(),
-                            mode_name: new_mode.name().to_string(),
-                            source: "桌面控制台面板".to_string(),
-                            result: result_msg,
+        match cmd {
+            IpcCommand::SetMode { mode } => {
+                let Some(new_mode) = PerformanceMode::try_from_i32(mode) else {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "SetMode".to_string(),
+                            message: format!("无效的性能模式: {}", mode),
                         },
                     );
-                    if was_boost {
+                    continue;
+                };
+
+                let old_mode = *current_mode.lock().unwrap();
+                let was_custom = *custom_mode_enabled.lock().unwrap();
+                let is_custom = new_mode == PerformanceMode::Custom;
+
+                crate::log_debug!("[面板指令] 切换性能模式 -> {}", new_mode.name());
+                let hw_res = if is_custom {
+                    let _ = tuning_mgr.set_silent_turbo(false);
+                    let tuning_cfg = custom_tuning.lock().unwrap().clone();
+                    match tuning_mgr.apply_tuning(&tuning_cfg) {
+                        Ok(_) => profile_mgr.apply_mode(PerformanceMode::Custom),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    if was_custom {
+                        let _ = tuning_mgr.enable_custom_mode(false);
+                    }
+                    if new_mode != PerformanceMode::Rage {
+                        let _ = tuning_mgr.set_silent_turbo(false);
+                    }
+                    profile_mgr.apply_mode(new_mode)
+                };
+
+                match hw_res {
+                    Ok(msg) => {
+                        *current_mode.lock().unwrap() = new_mode;
+                        *custom_mode_enabled.lock().unwrap() = is_custom;
+                        if new_mode != PerformanceMode::Rage {
+                            *turbo_sub_mode.lock().unwrap() = 1;
+                        }
+                        let was_boost = {
+                            let mut fb = fan_boost.lock().unwrap();
+                            let prev = *fb;
+                            *fb = false;
+                            prev
+                        };
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.performance_mode = new_mode.to_i32();
+                            cfg.fan_boost = false;
+                            if new_mode != PerformanceMode::Rage {
+                                cfg.turbo_sub_mode = 1;
+                            }
+                            cfg.mark_dirty();
+                        }
                         broadcast_event(
                             &clients,
-                            &IpcEvent::FanBoostChanged {
-                                enabled: false,
-                                message: "切换性能模式，暴风强冷已退出".into(),
+                            &IpcEvent::ModeChanged {
+                                success: true,
+                                mode: new_mode.to_i32(),
+                                mode_name: new_mode.name().to_string(),
+                                source: "桌面控制台面板".to_string(),
+                                result: msg,
+                            },
+                        );
+                        if was_boost {
+                            broadcast_event(
+                                &clients,
+                                &IpcEvent::FanBoostChanged {
+                                    success: true,
+                                    enabled: false,
+                                    message: "切换性能模式，暴风强冷已退出".into(),
+                                },
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::ModeChanged {
+                                success: false,
+                                mode: old_mode.to_i32(),
+                                mode_name: old_mode.name().to_string(),
+                                source: "桌面控制台面板".to_string(),
+                                result: e,
                             },
                         );
                     }
                 }
-                IpcCommand::SetFanBoost { enabled } => {
-                    {
-                        let mut f = fan_boost.lock().unwrap();
-                        *f = enabled;
+            }
+            IpcCommand::SetFanBoost { enabled } => {
+                let cur_mode = *current_mode.lock().unwrap();
+                let old_boost = *fan_boost.lock().unwrap();
+                crate::log_debug!("\n🖥️【面板指令】切换风扇强冷 (暴风散热) -> {}", enabled);
+                match profile_mgr.set_fan_boost(enabled, cur_mode) {
+                    Ok(msg) => {
+                        if !enabled && cur_mode == PerformanceMode::Custom {
+                            let tuning_cfg = custom_tuning.lock().unwrap().clone();
+                            let _ = tuning_mgr.apply_tuning(&tuning_cfg);
+                            let _ = profile_mgr.apply_mode(PerformanceMode::Custom);
+                        }
+                        *fan_boost.lock().unwrap() = enabled;
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.fan_boost = enabled;
+                            cfg.mark_dirty();
+                        }
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::FanBoostChanged {
+                                success: true,
+                                enabled,
+                                message: msg,
+                            },
+                        );
                     }
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.fan_boost = enabled;
-                        cfg.mark_dirty();
+                    Err(e) => {
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::FanBoostChanged {
+                                success: false,
+                                enabled: old_boost,
+                                message: e,
+                            },
+                        );
                     }
-                    let cur_mode = *current_mode.lock().unwrap();
-                    crate::log_debug!("\n🖥️【面板指令】切换风扇强冷 (暴风散热) -> {}", enabled);
-                    let result_msg = match profile_mgr.set_fan_boost(enabled, cur_mode) {
-                        Ok(msg) => msg,
-                        Err(e) => e,
-                    };
-
-                    let event = IpcEvent::FanBoostChanged {
-                        enabled,
-                        message: result_msg,
-                    };
-                    broadcast_event(&clients, &event);
                 }
-                IpcCommand::SetCustomMode { enabled } => {
-                    let target = if enabled { PerformanceMode::Custom } else { PerformanceMode::Balanced };
-                    *current_mode.lock().unwrap() = target;
-                    *custom_mode_enabled.lock().unwrap() = enabled;
-                    *fan_boost.lock().unwrap() = false;
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.performance_mode = target.to_i32();
-                        cfg.fan_boost = false;
-                        cfg.mark_dirty();
+            }
+            IpcCommand::SetCustomMode { enabled } => {
+                let old_mode = *current_mode.lock().unwrap();
+                let target = if enabled { PerformanceMode::Custom } else { PerformanceMode::Balanced };
+                let hw_res = if enabled {
+                    let _ = tuning_mgr.set_silent_turbo(false);
+                    let tuning_cfg = custom_tuning.lock().unwrap().clone();
+                    match tuning_mgr.apply_tuning(&tuning_cfg) {
+                        Ok(_) => profile_mgr.apply_mode(PerformanceMode::Custom),
+                        Err(e) => Err(e),
                     }
-                    let result_msg = if enabled {
-                        let tuning_cfg = custom_tuning.lock().unwrap().clone();
-                        let _ = tuning_mgr.apply_tuning(&tuning_cfg);
-                        profile_mgr.apply_mode(PerformanceMode::Custom).unwrap_or_else(|e| e)
-                    } else {
-                        let _ = tuning_mgr.enable_custom_mode(false);
-                        profile_mgr.apply_mode(PerformanceMode::Balanced).unwrap_or_else(|e| e)
-                    };
-                    broadcast_event(&clients, &IpcEvent::ModeChanged {
-                        mode: target.to_i32(),
-                        mode_name: target.name().to_string(),
-                        source: "桌面控制台面板".to_string(),
-                        result: result_msg,
-                    });
-                }
-                IpcCommand::SetSilentTurbo { enabled } => {
-                    let sub_mode = if enabled { 0 } else { 1 };
-                    {
-                        let mut tsm = turbo_sub_mode.lock().unwrap();
-                        *tsm = sub_mode;
-                    }
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.turbo_sub_mode = sub_mode;
-                        cfg.mark_dirty();
-                    }
-                    crate::log_debug!("\n🖥️【面板指令】设置静音狂暴模式 -> {}", enabled);
-                    let result_msg = match tuning_mgr.set_silent_turbo(enabled) {
-                        Ok(_) => format!("静音狂暴已{}", if enabled { "开启 (风扇转速限制 80% 压制啸叫)" } else { "关闭 (全速狂暴)" }),
-                        Err(e) => e,
-                    };
+                } else {
+                    let _ = tuning_mgr.enable_custom_mode(false);
+                    profile_mgr.apply_mode(PerformanceMode::Balanced)
+                };
 
-                    broadcast_event(
-                        &clients,
-                        &IpcEvent::TurboSubModeChanged {
-                            sub_mode,
-                            message: result_msg,
+                match hw_res {
+                    Ok(msg) => {
+                        *current_mode.lock().unwrap() = target;
+                        *custom_mode_enabled.lock().unwrap() = enabled;
+                        if enabled {
+                            *turbo_sub_mode.lock().unwrap() = 1;
+                        }
+                        let was_boost = {
+                            let mut fb = fan_boost.lock().unwrap();
+                            let prev = *fb;
+                            *fb = false;
+                            prev
+                        };
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.performance_mode = target.to_i32();
+                            cfg.fan_boost = false;
+                            if enabled {
+                                cfg.turbo_sub_mode = 1;
+                            }
+                            cfg.mark_dirty();
+                        }
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::ModeChanged {
+                                success: true,
+                                mode: target.to_i32(),
+                                mode_name: target.name().to_string(),
+                                source: "桌面控制台面板".to_string(),
+                                result: msg,
+                            },
+                        );
+                        if was_boost {
+                            broadcast_event(
+                                &clients,
+                                &IpcEvent::FanBoostChanged {
+                                    success: true,
+                                    enabled: false,
+                                    message: "切换性能模式，暴风强冷已退出".into(),
+                                },
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::ModeChanged {
+                                success: false,
+                                mode: old_mode.to_i32(),
+                                mode_name: old_mode.name().to_string(),
+                                source: "桌面控制台面板".to_string(),
+                                result: e,
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::SetSilentTurbo { enabled } => {
+                let old_sub = *turbo_sub_mode.lock().unwrap();
+                let sub_mode = if enabled { 0 } else { 1 };
+                crate::log_debug!("\n🖥️【面板指令】设置静音狂暴模式 -> {}", enabled);
+                match tuning_mgr.set_silent_turbo(enabled) {
+                    Ok(_) => {
+                        *turbo_sub_mode.lock().unwrap() = sub_mode;
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.turbo_sub_mode = sub_mode;
+                            cfg.mark_dirty();
+                        }
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::TurboSubModeChanged {
+                                success: true,
+                                sub_mode,
+                                message: format!(
+                                    "静音狂暴已{}",
+                                    if enabled { "开启 (风扇转速限制 80% 压制啸叫)" } else { "关闭 (全速狂暴)" }
+                                ),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::TurboSubModeChanged {
+                                success: false,
+                                sub_mode: old_sub,
+                                message: e,
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::SetTurboSubMode { sub_mode } => {
+                if sub_mode != 0 && sub_mode != 1 {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "SetTurboSubMode".to_string(),
+                            message: format!("无效的狂暴子模式: {}", sub_mode),
                         },
                     );
+                    continue;
                 }
-                IpcCommand::SetTurboSubMode { sub_mode } => {
-                    let is_silent = sub_mode == 0;
-                    {
-                        let mut tsm = turbo_sub_mode.lock().unwrap();
-                        *tsm = if is_silent { 0 } else { 1 };
+                let old_sub = *turbo_sub_mode.lock().unwrap();
+                let is_silent = sub_mode == 0;
+                crate::log_debug!(
+                    "\n🖥️【面板指令】设置狂暴子模式 -> {}",
+                    if is_silent { "静音狂暴 (限噪80W)" } else { "满血狂暴 (标准全速)" }
+                );
+                match tuning_mgr.set_silent_turbo(is_silent) {
+                    Ok(_) => {
+                        *turbo_sub_mode.lock().unwrap() = sub_mode;
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.turbo_sub_mode = sub_mode;
+                            cfg.mark_dirty();
+                        }
+                        let msg = if is_silent {
+                            "已激活 [静音狂暴]：风扇转速限制 80% 压制啸叫，80W 功耗平稳输出".to_string()
+                        } else {
+                            "已恢复 [满血狂暴 (标准)]：解除转速限制，阶梯全油门散热".to_string()
+                        };
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::TurboSubModeChanged {
+                                success: true,
+                                sub_mode,
+                                message: msg,
+                            },
+                        );
                     }
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.turbo_sub_mode = if is_silent { 0 } else { 1 };
-                        cfg.mark_dirty();
+                    Err(e) => {
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::TurboSubModeChanged {
+                                success: false,
+                                sub_mode: old_sub,
+                                message: e,
+                            },
+                        );
                     }
-                    crate::log_debug!("\n🖥️【面板指令】设置狂暴子模式 -> {}", if is_silent { "静音狂暴 (限噪80W)" } else { "满血狂暴 (标准全速)" });
-
-                    let result_msg = if is_silent {
-                        let _ = tuning_mgr.set_silent_turbo(true);
-                        "已激活 [静音狂暴]：风扇转速限制 80% 压制啸叫，80W 功耗平稳输出".to_string()
-                    } else {
-                        let _ = tuning_mgr.set_silent_turbo(false);
-                        "已恢复 [满血狂暴 (标准)]：解除转速限制，阶梯全油门散热".to_string()
-                    };
-
-                    broadcast_event(
-                        &clients,
-                        &IpcEvent::TurboSubModeChanged {
-                            sub_mode: if is_silent { 0 } else { 1 },
-                            message: result_msg,
-                        },
-                    );
                 }
-                IpcCommand::SetRgbColor { r, g, b } => {
-                    crate::log_debug!("[面板指令] RGB 颜色 -> R:{} G:{} B:{}", r, g, b);
-                    let result_msg = rgb_mgr.set_color(r, g, b).unwrap_or_else(|e| e);
-                    let next_eff = {
+            }
+            IpcCommand::SetRgbColor { r, g, b } => {
+                crate::log_debug!("[面板指令] RGB 颜色 -> R:{} G:{} B:{}", r, g, b);
+                match rgb_mgr.set_color(r, g, b) {
+                    Ok(msg) => {
                         *rgb_power.lock().unwrap() = true;
                         *rgb_color.lock().unwrap() = (r, g, b);
-                        let mut em = rgb_effect_mode.lock().unwrap();
-                        if *em == 1 {
-                            *em = 0;
+                        let next_eff = {
+                            let mut em = rgb_effect_mode.lock().unwrap();
+                            if *em == 1 {
+                                *em = 0;
+                            }
+                            *em
+                        };
+                        let bri = {
+                            let mut b_lock = rgb_brightness.lock().unwrap();
+                            if *b_lock == 0 {
+                                *b_lock = 100;
+                            }
+                            *b_lock
+                        };
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.rgb_power = true;
+                            cfg.rgb_r = r;
+                            cfg.rgb_g = g;
+                            cfg.rgb_b = b;
+                            cfg.rgb_brightness = bri;
+                            cfg.rgb_effect_mode = next_eff;
+                            cfg.mark_dirty();
                         }
-                        *em
-                    };
-                    let bri = {
-                        let mut b_lock = rgb_brightness.lock().unwrap();
-                        if *b_lock == 0 {
-                            *b_lock = 100;
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::RgbChanged {
+                                success: true,
+                                enabled: true,
+                                r,
+                                g,
+                                b,
+                                brightness: bri,
+                                effect_mode: next_eff,
+                                message: msg,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        let old_on = *rgb_power.lock().unwrap();
+                        let (or, og, ob) = *rgb_color.lock().unwrap();
+                        let obri = *rgb_brightness.lock().unwrap();
+                        let oeff = *rgb_effect_mode.lock().unwrap();
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::RgbChanged {
+                                success: false,
+                                enabled: old_on,
+                                r: or,
+                                g: og,
+                                b: ob,
+                                brightness: obri,
+                                effect_mode: oeff,
+                                message: e,
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::SetRgbPower { enabled } => {
+                crate::log_debug!("[面板指令] RGB 开关 -> {}", enabled);
+                match rgb_mgr.set_power(enabled) {
+                    Ok(msg) => {
+                        *rgb_power.lock().unwrap() = enabled;
+                        let bri = {
+                            let mut b_lock = rgb_brightness.lock().unwrap();
+                            if enabled && *b_lock == 0 {
+                                *b_lock = 100;
+                            }
+                            *b_lock
+                        };
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.rgb_power = enabled;
+                            cfg.rgb_brightness = bri;
+                            cfg.mark_dirty();
                         }
-                        *b_lock
-                    };
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.rgb_power = true;
-                        cfg.rgb_r = r;
-                        cfg.rgb_g = g;
-                        cfg.rgb_b = b;
-                        cfg.rgb_brightness = bri;
-                        cfg.rgb_effect_mode = next_eff;
-                        cfg.mark_dirty();
+                        let (r, g, b) = *rgb_color.lock().unwrap();
+                        let eff = *rgb_effect_mode.lock().unwrap();
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::RgbChanged {
+                                success: true,
+                                enabled,
+                                r,
+                                g,
+                                b,
+                                brightness: bri,
+                                effect_mode: eff,
+                                message: msg,
+                            },
+                        );
                     }
-                    broadcast_event(&clients, &IpcEvent::RgbChanged {
-                        enabled: true,
-                        r,
-                        g,
-                        b,
-                        brightness: bri,
-                        effect_mode: next_eff,
-                        message: result_msg,
-                    });
+                    Err(e) => {
+                        let old_on = *rgb_power.lock().unwrap();
+                        let (or, og, ob) = *rgb_color.lock().unwrap();
+                        let obri = *rgb_brightness.lock().unwrap();
+                        let oeff = *rgb_effect_mode.lock().unwrap();
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::RgbChanged {
+                                success: false,
+                                enabled: old_on,
+                                r: or,
+                                g: og,
+                                b: ob,
+                                brightness: obri,
+                                effect_mode: oeff,
+                                message: e,
+                            },
+                        );
+                    }
                 }
-                IpcCommand::SetRgbPower { enabled } => {
-                    crate::log_debug!("[面板指令] RGB 开关 -> {}", enabled);
-                    let result_msg = rgb_mgr.set_power(enabled).unwrap_or_else(|e| e);
-                    *rgb_power.lock().unwrap() = enabled;
-                    let bri = {
-                        let mut b_lock = rgb_brightness.lock().unwrap();
-                        if enabled && *b_lock == 0 {
-                            *b_lock = 100;
-                        }
-                        *b_lock
-                    };
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.rgb_power = enabled;
-                        cfg.rgb_brightness = bri;
-                        cfg.mark_dirty();
-                    }
-                    let (r, g, b) = *rgb_color.lock().unwrap();
-                    let eff = *rgb_effect_mode.lock().unwrap();
-                    broadcast_event(&clients, &IpcEvent::RgbChanged {
-                        enabled,
-                        r,
-                        g,
-                        b,
-                        brightness: bri,
-                        effect_mode: eff,
-                        message: result_msg,
-                    });
-                }
-                IpcCommand::SetRgbBrightness { percent } => {
-                    crate::log_debug!("[面板指令] RGB 亮度 -> {}%", percent);
-                    let result_msg = rgb_mgr.set_brightness(percent).unwrap_or_else(|e| e);
-                    let is_on = percent > 0;
-                    *rgb_brightness.lock().unwrap() = percent;
-                    *rgb_power.lock().unwrap() = is_on;
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.rgb_brightness = percent;
-                        cfg.rgb_power = is_on;
-                        cfg.mark_dirty();
-                    }
-                    let (r, g, b) = *rgb_color.lock().unwrap();
-                    let eff = *rgb_effect_mode.lock().unwrap();
-                    broadcast_event(&clients, &IpcEvent::RgbChanged {
-                        enabled: is_on,
-                        r,
-                        g,
-                        b,
-                        brightness: percent,
-                        effect_mode: eff,
-                        message: result_msg,
-                    });
-                }
-                IpcCommand::SetRgbEffect { effect_mode } => {
-                    crate::log_debug!("[面板指令] RGB 灯效 -> {}", effect_mode);
-                    let mode = RgbEffectMode::from_i32(effect_mode);
-                    let result_msg = rgb_mgr.set_effect(mode).unwrap_or_else(|e| e);
-                    *rgb_effect_mode.lock().unwrap() = effect_mode;
-                    *rgb_power.lock().unwrap() = true;
-                    let bri = {
-                        let mut b_lock = rgb_brightness.lock().unwrap();
-                        if *b_lock == 0 {
-                            *b_lock = 100;
-                        }
-                        *b_lock
-                    };
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.rgb_effect_mode = effect_mode;
-                        cfg.rgb_power = true;
-                        cfg.rgb_brightness = bri;
-                        cfg.mark_dirty();
-                    }
-                    let (r, g, b) = *rgb_color.lock().unwrap();
-                    broadcast_event(&clients, &IpcEvent::RgbChanged {
-                        enabled: true,
-                        r,
-                        g,
-                        b,
-                        brightness: bri,
-                        effect_mode,
-                        message: result_msg,
-                    });
-                }
-                IpcCommand::SetBatteryLimit { mode } => {
-                    let bat_m = BatteryLimitMode::from_i32(mode);
-                    crate::log_debug!("\n🖥️【面板指令】设置电池养护模式 -> {}", bat_m.name());
-                    let result_msg = match BatteryManager::set_limit(bat_m) {
-                        Ok(msg) => msg,
-                        Err(e) => e,
-                    };
-                    {
-                        let mut bm = battery_mode.lock().unwrap();
-                        *bm = bat_m;
-                    }
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.battery_limit_mode = bat_m.to_i32();
-                        cfg.mark_dirty();
-                    }
-                    let bat_info = BatteryManager::get_battery_info(bat_m);
-                    let event = IpcEvent::BatteryLimitChanged {
-                        mode: bat_m.to_i32(),
-                        mode_name: bat_m.name().to_string(),
-                        message: result_msg,
-                        battery_info: bat_info,
-                    };
-                    broadcast_event(&clients, &event);
-                }
-                IpcCommand::SetCustomTuning { config } => {
-                    crate::log_debug!(
-                        "[面板指令] 应用自定义参数: PL1={}W, PL2={}W, PL4={}W, Boost={}W",
-                        config.cpu_pl1, config.cpu_pl2, config.cpu_pl4, config.gpu_dynamic_boost
+            }
+            IpcCommand::SetRgbBrightness { percent } => {
+                if percent > 100 {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "SetRgbBrightness".to_string(),
+                            message: format!("无效的亮度百分比: {} (有效范围 0..=100)", percent),
+                        },
                     );
-                    let result = tuning_mgr.apply_tuning(&config);
-                    let msg = match result {
-                        Ok(m) => m,
-                        Err(e) => e,
-                    };
-                    {
+                    continue;
+                }
+                crate::log_debug!("[面板指令] RGB 亮度 -> {}%", percent);
+                match rgb_mgr.set_brightness(percent) {
+                    Ok(msg) => {
+                        let is_on = percent > 0;
+                        *rgb_brightness.lock().unwrap() = percent;
+                        *rgb_power.lock().unwrap() = is_on;
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.rgb_brightness = percent;
+                            cfg.rgb_power = is_on;
+                            cfg.mark_dirty();
+                        }
+                        let (r, g, b) = *rgb_color.lock().unwrap();
+                        let eff = *rgb_effect_mode.lock().unwrap();
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::RgbChanged {
+                                success: true,
+                                enabled: is_on,
+                                r,
+                                g,
+                                b,
+                                brightness: percent,
+                                effect_mode: eff,
+                                message: msg,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        let old_on = *rgb_power.lock().unwrap();
+                        let (or, og, ob) = *rgb_color.lock().unwrap();
+                        let obri = *rgb_brightness.lock().unwrap();
+                        let oeff = *rgb_effect_mode.lock().unwrap();
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::RgbChanged {
+                                success: false,
+                                enabled: old_on,
+                                r: or,
+                                g: og,
+                                b: ob,
+                                brightness: obri,
+                                effect_mode: oeff,
+                                message: e,
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::SetRgbEffect { effect_mode } => {
+                if !(0..=2).contains(&effect_mode) {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "SetRgbEffect".to_string(),
+                            message: format!("无效的灯效模式: {}", effect_mode),
+                        },
+                    );
+                    continue;
+                }
+                crate::log_debug!("[面板指令] RGB 灯效 -> {}", effect_mode);
+                let mode = RgbEffectMode::from_i32(effect_mode);
+                match rgb_mgr.set_effect(mode) {
+                    Ok(msg) => {
+                        *rgb_effect_mode.lock().unwrap() = effect_mode;
+                        *rgb_power.lock().unwrap() = true;
+                        let bri = {
+                            let mut b_lock = rgb_brightness.lock().unwrap();
+                            if *b_lock == 0 {
+                                *b_lock = 100;
+                            }
+                            *b_lock
+                        };
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.rgb_effect_mode = effect_mode;
+                            cfg.rgb_power = true;
+                            cfg.rgb_brightness = bri;
+                            cfg.mark_dirty();
+                        }
+                        let (r, g, b) = *rgb_color.lock().unwrap();
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::RgbChanged {
+                                success: true,
+                                enabled: true,
+                                r,
+                                g,
+                                b,
+                                brightness: bri,
+                                effect_mode,
+                                message: msg,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        let old_on = *rgb_power.lock().unwrap();
+                        let (or, og, ob) = *rgb_color.lock().unwrap();
+                        let obri = *rgb_brightness.lock().unwrap();
+                        let oeff = *rgb_effect_mode.lock().unwrap();
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::RgbChanged {
+                                success: false,
+                                enabled: old_on,
+                                r: or,
+                                g: og,
+                                b: ob,
+                                brightness: obri,
+                                effect_mode: oeff,
+                                message: e,
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::SetBatteryLimit { mode } => {
+                let Some(bat_m) = BatteryLimitMode::try_from_i32(mode) else {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "SetBatteryLimit".to_string(),
+                            message: format!("无效的电池养护模式: {}", mode),
+                        },
+                    );
+                    continue;
+                };
+                let old_bat_m = *battery_mode.lock().unwrap();
+                crate::log_debug!("\n🖥️【面板指令】设置电池养护模式 -> {}", bat_m.name());
+                match BatteryManager::set_limit(bat_m) {
+                    Ok(msg) => {
+                        *battery_mode.lock().unwrap() = bat_m;
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.battery_limit_mode = bat_m.to_i32();
+                            cfg.mark_dirty();
+                        }
+                        let bat_info = BatteryManager::get_battery_info(bat_m);
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::BatteryLimitChanged {
+                                success: true,
+                                mode: bat_m.to_i32(),
+                                mode_name: bat_m.name().to_string(),
+                                message: msg,
+                                battery_info: bat_info,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        let bat_info = BatteryManager::get_battery_info(old_bat_m);
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::BatteryLimitChanged {
+                                success: false,
+                                mode: old_bat_m.to_i32(),
+                                mode_name: old_bat_m.name().to_string(),
+                                message: e,
+                                battery_info: bat_info,
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::SetCustomTuning { config } => {
+                if let Err(err_msg) = validate_custom_tuning(&config) {
+                    broadcast_event(
+                        &clients,
+                        &IpcEvent::TuningResult {
+                            success: false,
+                            message: err_msg,
+                        },
+                    );
+                    continue;
+                }
+                crate::log_debug!(
+                    "[面板指令] 应用自定义参数: PL1={}W, PL2={}W, PL4={}W, Boost={}W",
+                    config.cpu_pl1, config.cpu_pl2, config.cpu_pl4, config.gpu_dynamic_boost
+                );
+                let _ = tuning_mgr.set_silent_turbo(false);
+                match tuning_mgr.apply_tuning(&config) {
+                    Ok(msg) => {
+                        if let Err(e) = profile_mgr.apply_mode(PerformanceMode::Custom) {
+                            broadcast_event(
+                                &clients,
+                                &IpcEvent::TuningResult {
+                                    success: false,
+                                    message: e,
+                                },
+                            );
+                            continue;
+                        }
                         *custom_tuning.lock().unwrap() = config.clone();
                         *current_mode.lock().unwrap() = PerformanceMode::Custom;
                         *custom_mode_enabled.lock().unwrap() = true;
-                        *fan_boost.lock().unwrap() = false;
+                        *turbo_sub_mode.lock().unwrap() = 1;
+                        let was_boost = {
+                            let mut fb = fan_boost.lock().unwrap();
+                            let prev = *fb;
+                            *fb = false;
+                            prev
+                        };
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.performance_mode = PerformanceMode::Custom.to_i32();
+                            cfg.fan_boost = false;
+                            cfg.turbo_sub_mode = 1;
+                            cfg.custom_tuning = config;
+                            cfg.mark_dirty();
+                        }
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::ModeChanged {
+                                success: true,
+                                mode: PerformanceMode::Custom.to_i32(),
+                                mode_name: PerformanceMode::Custom.name().to_string(),
+                                source: "自定义模式".to_string(),
+                                result: "已应用自定义性能参数".to_string(),
+                            },
+                        );
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::TuningResult {
+                                success: true,
+                                message: msg,
+                            },
+                        );
+                        if was_boost {
+                            broadcast_event(
+                                &clients,
+                                &IpcEvent::FanBoostChanged {
+                                    success: true,
+                                    enabled: false,
+                                    message: "切换性能模式，暴风强冷已退出".into(),
+                                },
+                            );
+                        }
                     }
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.performance_mode = PerformanceMode::Custom.to_i32();
-                        cfg.fan_boost = false;
-                        cfg.custom_tuning = config.clone();
-                        cfg.mark_dirty();
+                    Err(e) => {
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::TuningResult {
+                                success: false,
+                                message: e,
+                            },
+                        );
                     }
-                    let _ = profile_mgr.apply_mode(PerformanceMode::Custom);
-
-                    broadcast_event(&clients, &IpcEvent::ModeChanged {
-                        mode: PerformanceMode::Custom.to_i32(),
-                        mode_name: PerformanceMode::Custom.name().to_string(),
-                        source: "自定义模式".to_string(),
-                        result: "已应用自定义性能参数".to_string(),
-                    });
-                    broadcast_event(&clients, &IpcEvent::TuningResult { message: msg });
                 }
-                IpcCommand::SetFnLock { enabled } => {
-                    crate::log_debug!("\n🖥️【面板指令】切换 Fn 锁 -> {}", enabled);
-                    let result = LaptopSwitches::set_fn_lock(enabled);
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.fn_lock = enabled;
-                        cfg.mark_dirty();
+            }
+            IpcCommand::SetFnLock { enabled } => {
+                crate::log_debug!("\n🖥️【面板指令】切换 Fn 锁 -> {}", enabled);
+                match LaptopSwitches::set_fn_lock(enabled) {
+                    Ok(_) => {
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.fn_lock = enabled;
+                            cfg.mark_dirty();
+                        }
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::SwitchChanged {
+                                success: true,
+                                switch_name: "fn_lock".to_string(),
+                                state: enabled,
+                                message: format!("Fn 功能键锁定已{}", if enabled { "开启" } else { "关闭" }),
+                            },
+                        );
                     }
-                    let event = IpcEvent::SwitchChanged {
-                        switch_name: "fn_lock".to_string(),
-                        state: enabled,
-                        message: match result {
-                            Ok(_) => format!("Fn 功能键锁定已{}", if enabled { "开启" } else { "关闭" }),
-                            Err(e) => format!("设置失败: {}", e),
+                    Err(e) => {
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::SwitchChanged {
+                                success: false,
+                                switch_name: "fn_lock".to_string(),
+                                state: LaptopSwitches::get_fn_lock(),
+                                message: format!("设置失败: {}", e),
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::SetWinLock { locked } => {
+                crate::log_debug!("\n🖥️【面板指令】切换 Win 键锁定 -> {}", locked);
+                match LaptopSwitches::set_win_lock(locked) {
+                    Ok(_) => {
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.win_lock = locked;
+                            cfg.mark_dirty();
+                        }
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::SwitchChanged {
+                                success: true,
+                                switch_name: "win_lock".to_string(),
+                                state: locked,
+                                message: format!("Windows 键已{}", if locked { "锁定 (游戏防误触)" } else { "解锁" }),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::SwitchChanged {
+                                success: false,
+                                switch_name: "win_lock".to_string(),
+                                state: LaptopSwitches::get_win_lock(),
+                                message: format!("设置失败: {}", e),
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::SetTouchpadDisable { disabled } => {
+                crate::log_debug!("\n🖥️【面板指令】切换触控板状态 -> 禁用: {}", disabled);
+                match LaptopSwitches::set_touchpad_disabled(disabled) {
+                    Ok(_) => {
+                        {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.touchpad_disabled = disabled;
+                            cfg.mark_dirty();
+                        }
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::SwitchChanged {
+                                success: true,
+                                switch_name: "touchpad_disabled".to_string(),
+                                state: disabled,
+                                message: format!("触摸板已{}", if disabled { "禁用" } else { "启用" }),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::SwitchChanged {
+                                success: false,
+                                switch_name: "touchpad_disabled".to_string(),
+                                state: LaptopSwitches::get_touchpad_disabled(),
+                                message: format!("设置失败: {}", e),
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::SwitchGpuMode { to_direct } => {
+                if let Err(err_msg) = authorize_privileged(cred) {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "SwitchGpuMode".to_string(),
+                            message: err_msg,
                         },
-                    };
-                    broadcast_event(&clients, &event);
+                    );
+                    continue;
                 }
-                IpcCommand::SetWinLock { locked } => {
-                    crate::log_debug!("\n🖥️【面板指令】切换 Win 键锁定 -> {}", locked);
-                    let result = LaptopSwitches::set_win_lock(locked);
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.win_lock = locked;
-                        cfg.mark_dirty();
+                let target = if to_direct {
+                    GpuOutputMode::Direct
+                } else {
+                    GpuOutputMode::Hybrid
+                };
+                crate::log_debug!("\n🖥️【显卡切换】收到请求切换为 -> {}", target.name());
+                let actual = GpuModeManager::detect_current_mode();
+                match GpuModeManager::switch_mode(target) {
+                    Ok(m) => {
+                        let pending_str = if target == actual {
+                            None
+                        } else {
+                            Some(target.name().to_string())
+                        };
+                        *pending_gpu_mode.lock().unwrap() = pending_str.clone();
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::GpuModeResult {
+                                success: true,
+                                current_mode: actual.name().to_string(),
+                                gpu_mode_code: actual.code().to_string(),
+                                pending_gpu_mode: pending_str,
+                                message: m,
+                            },
+                        );
                     }
-                    let event = IpcEvent::SwitchChanged {
-                        switch_name: "win_lock".to_string(),
-                        state: locked,
-                        message: match result {
-                            Ok(_) => format!("Windows 键已{}", if locked { "锁定 (游戏防误触)" } else { "解锁" }),
-                            Err(e) => format!("设置失败: {}", e),
+                    Err(e) => {
+                        let pending = pending_gpu_mode.lock().unwrap().clone();
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::GpuModeResult {
+                                success: false,
+                                current_mode: actual.name().to_string(),
+                                gpu_mode_code: actual.code().to_string(),
+                                pending_gpu_mode: pending,
+                                message: e,
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::SetDgpuRuntimePower { power_on } => {
+                crate::log_debug!("\n🖥️【显卡电源】切换独显运行时 ACPI 供电 -> 供电开启: {}", power_on);
+                let actual = GpuModeManager::detect_current_mode();
+                let pending = pending_gpu_mode.lock().unwrap().clone();
+                match GpuModeManager::set_dgpu_runtime_power(power_on) {
+                    Ok(m) => {
+                        let (cur_str, code_str) = if power_on {
+                            ("混合输出 (独显就绪)".to_string(), "hybrid".to_string())
+                        } else {
+                            ("纯核显省电 (独显断电)".to_string(), "integrated_only".to_string())
+                        };
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::GpuModeResult {
+                                success: true,
+                                current_mode: cur_str,
+                                gpu_mode_code: code_str,
+                                pending_gpu_mode: pending,
+                                message: m,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        broadcast_event(
+                            &clients,
+                            &IpcEvent::GpuModeResult {
+                                success: false,
+                                current_mode: actual.name().to_string(),
+                                gpu_mode_code: actual.code().to_string(),
+                                pending_gpu_mode: pending,
+                                message: e,
+                            },
+                        );
+                    }
+                }
+            }
+            IpcCommand::InstallDrivers => {
+                if let Err(err_msg) = authorize_privileged(cred) {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "InstallDrivers".to_string(),
+                            message: err_msg,
                         },
-                    };
-                    broadcast_event(&clients, &event);
+                    );
+                    continue;
                 }
-                IpcCommand::SetTouchpadDisable { disabled } => {
-                    crate::log_debug!("\n🖥️【面板指令】切换触控板状态 -> 禁用: {}", disabled);
-                    let result = LaptopSwitches::set_touchpad_disabled(disabled);
-                    {
-                        let mut cfg = app_config_storage.lock().unwrap();
-                        cfg.touchpad_disabled = disabled;
-                        cfg.mark_dirty();
+                crate::log_debug!("\n🖥️【面板指令】收到驱动一键安装部署请求");
+                let (success, msg) = match DriverManager::install_and_setup() {
+                    Ok(m) => (true, m),
+                    Err(e) => (false, e),
+                };
+                if success && !hotkey_connected.load(Ordering::SeqCst) {
+                    let st = start_hotkey_listener(
+                        Arc::clone(&clients),
+                        Arc::clone(&current_mode),
+                        Arc::clone(&fan_boost),
+                        Arc::clone(&turbo_sub_mode),
+                        Arc::clone(&custom_mode_enabled),
+                        Arc::clone(&app_config_storage),
+                        Arc::clone(&profile_mgr),
+                        Arc::clone(&tuning_mgr),
+                    );
+                    if matches!(st, HotkeyStatus::Connected(_)) {
+                        hotkey_connected.store(true, Ordering::SeqCst);
                     }
-                    let event = IpcEvent::SwitchChanged {
-                        switch_name: "touchpad_disabled".to_string(),
-                        state: disabled,
-                        message: match result {
-                            Ok(_) => format!("触摸板已{}", if disabled { "禁用" } else { "启用" }),
-                            Err(e) => format!("设置失败: {}", e),
-                        },
-                    };
-                    broadcast_event(&clients, &event);
                 }
-                IpcCommand::SwitchGpuMode { to_direct } => {
-                    let target = if to_direct {
-                        GpuOutputMode::Direct
-                    } else {
-                        GpuOutputMode::Hybrid
-                    };
-                    crate::log_debug!("\n🖥️【显卡切换】收到请求切换为 -> {}", target.name());
-                    let result = GpuModeManager::switch_mode(target);
-                    let (msg, cur_str) = match result {
-                        Ok(m) => (m, target.name().to_string()),
-                        Err(e) => (e, GpuModeManager::detect_current_mode().name().to_string()),
-                    };
-
-                    let event = IpcEvent::GpuModeResult {
-                        current_mode: cur_str,
-                        message: msg,
-                    };
-                    broadcast_event(&clients, &event);
+                let new_ds = DriverManager::check_status();
+                {
+                    let mut ds = driver_status.lock().unwrap();
+                    *ds = new_ds.clone();
                 }
-                IpcCommand::SetDgpuRuntimePower { power_on } => {
-                    crate::log_debug!("\n🖥️【显卡电源】切换独显运行时 ACPI 供电 -> 供电开启: {}", power_on);
-                    let (msg, cur_str) = match GpuModeManager::set_dgpu_runtime_power(power_on) {
-                        Ok(m) => (m, if power_on { "混合输出 (独显就绪)".to_string() } else { "纯核显省电 (独显断电)".to_string() }),
-                        Err(e) => (e, GpuModeManager::detect_current_mode().name().to_string()),
-                    };
-
-                    let event = IpcEvent::GpuModeResult {
-                        current_mode: cur_str,
-                        message: msg,
-                    };
-                    broadcast_event(&clients, &event);
-                }
-                IpcCommand::InstallDrivers => {
-                    crate::log_debug!("\n🖥️【面板指令】收到驱动一键安装部署请求");
-                    let (success, msg) = match DriverManager::install_and_setup() {
-                        Ok(m) => (true, m),
-                        Err(e) => (false, e),
-                    };
-                    let new_ds = DriverManager::check_status();
-                    {
-                        let mut ds = driver_status.lock().unwrap();
-                        *ds = new_ds.clone();
-                    }
-                    let event = IpcEvent::DriverInstallResult {
+                broadcast_event(
+                    &clients,
+                    &IpcEvent::DriverInstallResult {
                         success,
                         message: msg,
                         status: new_ds,
-                    };
-                    broadcast_event(&clients, &event);
+                    },
+                );
+            }
+            IpcCommand::InstallAcpiPatches => {
+                if let Err(err_msg) = authorize_privileged(cred) {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "InstallAcpiPatches".to_string(),
+                            message: err_msg,
+                        },
+                    );
+                    continue;
                 }
-                IpcCommand::InstallAcpiPatches => {
-                    crate::log_debug!("\n🖥️【ACPI补丁】收到一键安装硬件睡眠与无声修复补丁请求...");
-                    let (success, msg) = match AcpiPatchManager::install_all_patches() {
-                        Ok(m) => (true, m),
-                        Err(e) => (false, e),
-                    };
-                    let st = AcpiPatchManager::check_status();
-                    let event = IpcEvent::AcpiPatchResult {
+                crate::log_debug!("\n🖥️【ACPI补丁】收到一键安装硬件睡眠与无声修复补丁请求...");
+                let (success, msg) = match AcpiPatchManager::install_all_patches() {
+                    Ok(m) => (true, m),
+                    Err(e) => (false, e),
+                };
+                let st = AcpiPatchManager::check_status();
+                broadcast_event(
+                    &clients,
+                    &IpcEvent::AcpiPatchResult {
                         success,
                         message: msg,
                         status: st,
-                    };
-                    broadcast_event(&clients, &event);
+                    },
+                );
+            }
+            IpcCommand::RollbackAcpiPatches => {
+                if let Err(err_msg) = authorize_privileged(cred) {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "RollbackAcpiPatches".to_string(),
+                            message: err_msg,
+                        },
+                    );
+                    continue;
                 }
-                IpcCommand::RollbackAcpiPatches => {
-                    crate::log_debug!("\n🖥️【ACPI补丁】收到一键回滚补丁请求...");
-                    let (success, msg) = match AcpiPatchManager::rollback_patches() {
-                        Ok(m) => (true, m),
-                        Err(e) => (false, e),
-                    };
-                    let st = AcpiPatchManager::check_status();
-                    let event = IpcEvent::AcpiPatchResult {
+                crate::log_debug!("\n🖥️【ACPI补丁】收到一键回滚补丁请求...");
+                let (success, msg) = match AcpiPatchManager::rollback_patches() {
+                    Ok(m) => (true, m),
+                    Err(e) => (false, e),
+                };
+                let st = AcpiPatchManager::check_status();
+                broadcast_event(
+                    &clients,
+                    &IpcEvent::AcpiPatchResult {
                         success,
                         message: msg,
                         status: st,
-                    };
-                    broadcast_event(&clients, &event);
+                    },
+                );
+            }
+            IpcCommand::InstallHibernateFix => {
+                if let Err(err_msg) = authorize_privileged(cred) {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "InstallHibernateFix".to_string(),
+                            message: err_msg,
+                        },
+                    );
+                    continue;
                 }
-                IpcCommand::InstallHibernateFix => {
-                    crate::log_debug!("\n🖥️【休眠防黑屏】收到一键加固 S4 磁盘休眠唤醒防黑屏全链路请求...");
-                    let (success, msg) = match HibernateManager::install_hibernate_fix() {
-                        Ok(m) => (true, m),
-                        Err(e) => (false, e),
-                    };
-                    let st = HibernateManager::check_status();
-                    let event = IpcEvent::HibernateFixResult {
+                crate::log_debug!("\n🖥️【休眠防黑屏】收到一键加固 S4 磁盘休眠唤醒防黑屏全链路请求...");
+                let (success, msg) = match HibernateManager::install_hibernate_fix() {
+                    Ok(m) => (true, m),
+                    Err(e) => (false, e),
+                };
+                let st = HibernateManager::check_status();
+                broadcast_event(
+                    &clients,
+                    &IpcEvent::HibernateFixResult {
                         success,
                         message: msg,
                         status: st,
-                    };
-                    broadcast_event(&clients, &event);
+                    },
+                );
+            }
+            IpcCommand::RollbackHibernateFix => {
+                if let Err(err_msg) = authorize_privileged(cred) {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "RollbackHibernateFix".to_string(),
+                            message: err_msg,
+                        },
+                    );
+                    continue;
                 }
-                IpcCommand::RollbackHibernateFix => {
-                    crate::log_debug!("\n🖥️【休眠防黑屏】收到回滚休眠配置请求...");
-                    let (success, msg) = match HibernateManager::rollback_hibernate_fix() {
-                        Ok(m) => (true, m),
-                        Err(e) => (false, e),
-                    };
-                    let st = HibernateManager::check_status();
-                    let event = IpcEvent::HibernateFixResult {
+                crate::log_debug!("\n🖥️【休眠防黑屏】收到回滚休眠配置请求...");
+                let (success, msg) = match HibernateManager::rollback_hibernate_fix() {
+                    Ok(m) => (true, m),
+                    Err(e) => (false, e),
+                };
+                let st = HibernateManager::check_status();
+                broadcast_event(
+                    &clients,
+                    &IpcEvent::HibernateFixResult {
                         success,
                         message: msg,
                         status: st,
-                    };
-                    broadcast_event(&clients, &event);
+                    },
+                );
+            }
+            IpcCommand::ExitAndRestoreHardware => {
+                if let Err(err_msg) = authorize_privileged(cred) {
+                    send_to_client(
+                        &mut reply_stream,
+                        &IpcEvent::Error {
+                            action: "ExitAndRestoreHardware".to_string(),
+                            message: err_msg,
+                        },
+                    );
+                    continue;
                 }
-                IpcCommand::ExitAndRestoreHardware => {
-                    flush_pending_config();
-                    restore_hardware_independent_mode();
-                    crate::log_info!("[Daemon] 硬件脱机还原完毕，守护服务退出");
-                    let _ = std::fs::remove_file(crate::ipc::IPC_SOCKET_PATH);
-                    std::process::exit(0);
-                }
-                IpcCommand::GetStatus => {
-                    let cur = *current_mode.lock().unwrap();
-                    let is_boost = *fan_boost.lock().unwrap();
-                    let sub_m = *turbo_sub_mode.lock().unwrap();
-                    let is_rgb_on = *rgb_power.lock().unwrap();
-                    let (r, g, b) = *rgb_color.lock().unwrap();
-                    let rgb_bri = *rgb_brightness.lock().unwrap();
-                    let rgb_eff = *rgb_effect_mode.lock().unwrap();
-                    let bat_m = *battery_mode.lock().unwrap();
-                    let tuning_val = custom_tuning.lock().unwrap().clone();
-                    let ds_val = {
-                        let fresh = DriverManager::check_status();
-                        let mut ds_lock = driver_status.lock().unwrap();
-                        *ds_lock = fresh.clone();
-                        fresh
-                    };
+                flush_pending_config();
+                restore_hardware_independent_mode();
+                let ack = IpcEvent::ShutdownAck {
+                    success: true,
+                    message: "硬件脱机还原完毕，守护服务即将退出".to_string(),
+                };
+                send_to_client(&mut reply_stream, &ack);
+                broadcast_event(&clients, &ack);
+                request_shutdown();
+                break;
+            }
+            IpcCommand::GetStatus => {
+                let cur = *current_mode.lock().unwrap();
+                let is_boost = *fan_boost.lock().unwrap();
+                let sub_m = *turbo_sub_mode.lock().unwrap();
+                let is_rgb_on = *rgb_power.lock().unwrap();
+                let (r, g, b) = *rgb_color.lock().unwrap();
+                let rgb_bri = *rgb_brightness.lock().unwrap();
+                let rgb_eff = *rgb_effect_mode.lock().unwrap();
+                let bat_m = *battery_mode.lock().unwrap();
+                let tuning_val = custom_tuning.lock().unwrap().clone();
+                let ds_val = {
+                    let fresh = DriverManager::check_status();
+                    let mut ds_lock = driver_status.lock().unwrap();
+                    *ds_lock = fresh.clone();
+                    fresh
+                };
+                let is_custom_on = *custom_mode_enabled.lock().unwrap();
+                let cur_gpu = GpuModeManager::detect_current_mode();
+                let pending_gpu = pending_gpu_mode.lock().unwrap().clone();
 
-                    let is_custom_on = *custom_mode_enabled.lock().unwrap();
-
-                    let status = IpcEvent::FullStatus {
-                        mode: cur.to_i32(),
-                        turbo_sub_mode: sub_m,
-                        custom_mode_enabled: is_custom_on,
-                        fan_boost: is_boost,
-                        fn_lock: LaptopSwitches::get_fn_lock(),
-                        win_lock: LaptopSwitches::get_win_lock(),
-                        touchpad_disabled: LaptopSwitches::get_touchpad_disabled(),
-                        rgb_power: is_rgb_on,
-                        rgb_r: r,
-                        rgb_g: g,
-                        rgb_b: b,
-                        rgb_brightness: rgb_bri,
-                        rgb_effect_mode: rgb_eff,
-                        battery_limit_mode: bat_m.to_i32(),
-                        battery_info: BatteryManager::get_battery_info(bat_m),
-                        tuning: tuning_val,
-                        gpu_mode: GpuModeManager::detect_current_mode().name().to_string(),
-                        driver_status: ds_val,
-                        acpi_patch_status: AcpiPatchManager::check_status(),
-                        hibernate_status: HibernateManager::check_status(),
-                    };
-                    broadcast_event(&clients, &status);
-                }
-                IpcCommand::WakeupGui => {
-                    crate::log_debug!("\n🖥️【唤醒指令】收到唤醒前端 UI 界面请求，广播唤醒事件");
-                    broadcast_event(&clients, &IpcEvent::WakeupRequested);
-                }
+                let status = IpcEvent::FullStatus {
+                    mode: cur.to_i32(),
+                    turbo_sub_mode: sub_m,
+                    custom_mode_enabled: is_custom_on,
+                    fan_boost: is_boost,
+                    fn_lock: LaptopSwitches::get_fn_lock(),
+                    win_lock: LaptopSwitches::get_win_lock(),
+                    touchpad_disabled: LaptopSwitches::get_touchpad_disabled(),
+                    rgb_power: is_rgb_on,
+                    rgb_r: r,
+                    rgb_g: g,
+                    rgb_b: b,
+                    rgb_brightness: rgb_bri,
+                    rgb_effect_mode: rgb_eff,
+                    battery_limit_mode: bat_m.to_i32(),
+                    battery_info: BatteryManager::get_battery_info(bat_m),
+                    tuning: tuning_val,
+                    gpu_mode: cur_gpu.name().to_string(),
+                    gpu_mode_code: cur_gpu.code().to_string(),
+                    pending_gpu_mode: pending_gpu,
+                    driver_status: ds_val,
+                    acpi_patch_status: AcpiPatchManager::check_status(),
+                    hibernate_status: HibernateManager::check_status(),
+                };
+                broadcast_event(&clients, &status);
+            }
+            IpcCommand::WakeupGui => {
+                crate::log_debug!("\n🖥️【唤醒指令】收到唤醒前端 UI 界面请求，广播唤醒事件");
+                broadcast_event(&clients, &IpcEvent::WakeupRequested);
             }
         }
     }
@@ -891,7 +1780,7 @@ fn broadcast_event(clients: &Arc<Mutex<Vec<UnixStream>>>, event: &IpcEvent) {
 
     let mut list = clients.lock().unwrap();
     list.retain_mut(|client| {
-        let _ = client.set_write_timeout(Some(std::time::Duration::from_millis(50)));
+        let _ = client.set_write_timeout(Some(Duration::from_millis(50)));
         client.write_all(msg.as_bytes()).is_ok()
     });
 }
@@ -905,12 +1794,13 @@ pub fn restore_hardware_independent_mode() {
     let _ = tuning_mgr.set_silent_turbo(false);
     let _ = tuning_mgr.enable_custom_mode(false);
     let _ = profile_mgr.set_fan_boost(false, PerformanceMode::Balanced);
-    let _ = profile_mgr.apply_mode(PerformanceMode::Balanced);
     let _ = LaptopSwitches::force_unlock_win_key();
     let _ = LaptopSwitches::set_touchpad_disabled(false);
     let _ = LaptopSwitches::set_fn_lock(false);
     TuningManager::reset_gpu_offsets();
-    let _ = GpuModeManager::set_dgpu_runtime_power(true);
+    if GpuModeManager::detect_current_mode() == GpuOutputMode::Hybrid {
+        let _ = GpuModeManager::set_dgpu_runtime_power(true);
+    }
 
     use crate::ec::{EcInterface, registers};
     let ec = EcInterface::new();

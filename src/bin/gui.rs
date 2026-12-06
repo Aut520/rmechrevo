@@ -8,7 +8,6 @@ use std::fs;
 use std::process::Command;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 强制开启 Linux / WebKitGTK 硬件加速 (GPU 渲染)，彻底杜绝 CPU 软件光栅化掉帧
     unsafe {
         if env::var("WEBKIT_FORCE_COMPOSITING_MODE").is_err() {
             env::set_var("WEBKIT_FORCE_COMPOSITING_MODE", "1");
@@ -24,12 +23,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
 
     if args.iter().any(|arg| arg == "--daemon" || arg == "--daemon-only") {
-        return rmechrevo_core::daemon_service::run_daemon_server();
+        return rmechrevo_core::daemon_service::run_daemon_entrypoint();
     }
 
     let is_root = unsafe { libc::geteuid() == 0 };
 
-    // 如果以 root 身份运行 (如 sudo rmechrevo)，降权至活跃桌面用户，避免 Wayland / X11 拒绝显示
     if is_root {
         if let Some(target_user) = detect_desktop_user() {
             println!("========================================================");

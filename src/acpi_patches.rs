@@ -25,7 +25,6 @@ impl AcpiPatchManager {
     const HOOK_SCRIPT_PATH: &'static str = "/etc/initramfs-tools/hooks/acpi_override";
     const DRACUT_ACPI_CONF: &'static str = "/etc/dracut.conf.d/99-acpi-override.conf";
 
-    /// 检测系统当前运行中 DSDT 是否已具备 PEHP=Zero
     fn is_dsdt_pehp_zero() -> bool {
         if let Ok(raw) = fs::read(Self::DSDT_SRC) {
             let pat_zero: [u8; 6] = [0x08, 0x50, 0x45, 0x48, 0x50, 0x00];
@@ -63,11 +62,12 @@ impl AcpiPatchManager {
             }
         }
 
-        // 判定核心补丁是否已生效：内核正在运行 PEHP=0 或 启动映像挂钩就绪 或 dmesg 显示 table upgrade
-        let active_in_kernel = pehp_zero_active || (dsdt_file_exists && hook_installed) || dmesg_found;
+        let active_in_kernel = pehp_zero_active || dmesg_found;
 
         let message = if active_in_kernel {
             "独显直连睡眠防黑屏补丁 (PEHP=0) 已生效，睡眠唤醒保护已就绪".to_string()
+        } else if dsdt_file_exists && hook_installed {
+            "补丁与引导挂钩已部署，将在下次重启后生效".to_string()
         } else if dsdt_file_exists && !hook_installed {
             "检测到 DSDT 补丁文件但缺少引导挂钩脚本，请点击「部署修复补丁集」".to_string()
         } else {
@@ -85,8 +85,6 @@ impl AcpiPatchManager {
         }
     }
 
-    /// 生成 DSDT 补丁 AML 数据 (修复独显直连睡眠无法唤醒)
-    /// 原理：将 Name(PEHP, One) 改为 Name(PEHP, Zero)，避免 pciehp 驱动在唤醒时误摘掉独显
     pub fn generate_dsdt_patched_aml() -> Result<Vec<u8>, String> {
         let raw = fs::read(Self::DSDT_SRC)
             .map_err(|e| format!("读取原生 DSDT 失败: {}。请确认以 root 运行。", e))?;
@@ -95,7 +93,6 @@ impl AcpiPatchManager {
             return Err("DSDT 表长度异常".into());
         }
 
-        // 特征码: Name (PEHP, One) -> 0x08, 'P', 'E', 'H', 'P', 0x01
         let pat: [u8; 6] = [0x08, 0x50, 0x45, 0x48, 0x50, 0x01];
         let mut matches = Vec::new();
 
@@ -106,7 +103,6 @@ impl AcpiPatchManager {
         }
 
         if matches.is_empty() {
-            // 检查是否已经为 Zero (0x08, 'P', 'E', 'H', 'P', 0x00)
             let pat_zero: [u8; 6] = [0x08, 0x50, 0x45, 0x48, 0x50, 0x00];
             if raw.windows(pat_zero.len()).any(|w| w == pat_zero) {
                 return Ok(raw);
@@ -137,7 +133,6 @@ impl AcpiPatchManager {
         Ok(patched)
     }
 
-    /// 查找系统中 OEM Table ID 为 CPMACPV4 的原生 SSDT 表
     pub fn find_cpmacpv4_ssdt() -> Result<(String, Vec<u8>), String> {
         let tables_dir = Path::new("/sys/firmware/acpi/tables");
         if !tables_dir.exists() {
@@ -160,7 +155,6 @@ impl AcpiPatchManager {
         Err("当前硬件未包含 CPMACPV4 表 (AMD 平台原生支持音频，无需此表)".into())
     }
 
-    /// 查找系统中 OEM Table ID 为 UPEPRPL 的原生 SSDT 表 (独显 D3cold 修复目标)
     pub fn find_upeprpl_ssdt() -> Result<(String, Vec<u8>), String> {
         let tables_dir = Path::new("/sys/firmware/acpi/tables");
         if !tables_dir.exists() {
@@ -181,6 +175,37 @@ impl AcpiPatchManager {
         }
 
         Err("当前硬件未包含 UPEPRPL 表 (当前固件内建电源门控，无需此表)".into())
+    }
+
+    fn command_exists(cmd: &str) -> bool {
+        Command::new("which")
+            .arg(cmd)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn rebuild_initrd() -> Result<&'static str, String> {
+        let candidates: [(&str, &[&str]); 3] = [
+            ("dracut", &["-f"]),
+            ("update-initramfs", &["-u"]),
+            ("mkinitcpio", &["-P"]),
+        ];
+
+        for (tool, args) in candidates {
+            if Self::command_exists(tool) {
+                let status = Command::new(tool)
+                    .args(args)
+                    .status()
+                    .map_err(|e| format!("执行 {} 失败: {}", tool, e))?;
+                if !status.success() {
+                    return Err(format!("{} 退出码异常: {:?}", tool, status.code()));
+                }
+                return Ok(tool);
+            }
+        }
+
+        Err("未找到 dracut、update-initramfs 或 mkinitcpio，无法重建引导映像".into())
     }
 
     pub fn install_all_patches() -> Result<String, String> {
@@ -235,43 +260,37 @@ fi
             let _ = fs::write(Self::DRACUT_ACPI_CONF, dracut_conf);
         }
 
-        println!("[ACPI补丁] 正在重新生成内核 initramfs 引导映像 (update-initramfs -u)...");
-        let status = Command::new("update-initramfs")
-            .arg("-u")
-            .status();
-
-        match status {
-            Ok(s) if s.success() => {
-                let msg = "🎉 硬件睡眠唤醒补丁已成功部署到系统启动映像！PEHP=0 直连睡眠防护已就绪。".to_string();
-                println!("{}", msg);
-                Ok(msg)
-            }
-            Ok(s) => Err(format!("update-initramfs 退出码异常: {:?}", s.code())),
-            Err(e) => {
-                // 回退尝试 dracut
-                if Command::new("dracut").arg("-f").status().map(|s| s.success()).unwrap_or(false) {
-                    Ok("🎉 补丁已通过 dracut 成功更新至内核映像！".to_string())
-                } else {
-                    Err(format!("执行 update-initramfs 失败: {}", e))
-                }
-            }
-        }
+        println!("[ACPI补丁] 正在重新生成内核引导映像...");
+        let tool = Self::rebuild_initrd()?;
+        let msg = format!(
+            "🎉 硬件睡眠唤醒补丁已通过 {} 成功部署到系统启动映像！PEHP=0 直连睡眠防护已就绪。",
+            tool
+        );
+        println!("{}", msg);
+        Ok(msg)
     }
 
     pub fn rollback_patches() -> Result<String, String> {
         let _ = fs::remove_file(Self::HOOK_SCRIPT_PATH);
         let _ = fs::remove_file(Self::DRACUT_ACPI_CONF);
-        if Path::new(Self::ACPI_OVERRIDE_DIR).exists() {
-            let _ = fs::remove_dir_all(Self::ACPI_OVERRIDE_DIR);
+
+        let override_dir = Path::new(Self::ACPI_OVERRIDE_DIR);
+        for name in ["DSDT.aml", "SSDT_CPMACPV4.aml", "SSDT_UPEPRPL.aml"] {
+            let _ = fs::remove_file(override_dir.join(name));
+        }
+        if override_dir.exists() {
+            if let Ok(mut entries) = fs::read_dir(override_dir) {
+                if entries.next().is_none() {
+                    let _ = fs::remove_dir(override_dir);
+                }
+            }
         }
 
-        println!("[ACPI补丁] 正在回滚 initramfs 引导映像...");
-        let status = Command::new("update-initramfs").arg("-u").status();
-        match status {
-            Ok(s) if s.success() => {
-                Ok("已成功卸载 ACPI 补丁并重构系统启动映像，系统已恢复为原生 ACPI 表。".into())
-            }
-            _ => Err("执行 update-initramfs -u 失败，请确认系统特权权限".into()),
-        }
+        println!("[ACPI补丁] 正在回滚内核引导映像...");
+        let tool = Self::rebuild_initrd()?;
+        Ok(format!(
+            "已成功卸载 ACPI 补丁并通过 {} 重构系统启动映像，系统已恢复为原生 ACPI 表。",
+            tool
+        ))
     }
 }

@@ -7,31 +7,33 @@
 ```text
 +-----------------------------------+        Unix Socket (JSON Lines)       +-----------------------------------+
 |  rmechrevo (普通桌面用户进程)      | <====================================> |  rmechrevo-daemon (systemd root)  |
-|  - Tauri 2 + Vue 3 前端界面       |        /tmp/rmechrevo.sock            |  - EC / ACPI 串行读写 (Mutex)     |
-|  - 系统托盘与无边框毛玻璃窗口      |                                        |  - 物理模式按键监听 (evdev)       |
-|  - WebKitGTK GPU 硬件加速         |                                        |  - 2s 遥测采集与多客户端广播      |
-|  - 本地外观偏好 (localStorage)    |                                        |  - 配置防抖持久化与脱机硬件还原   |
+|  - Tauri 2 + Vue 3 前端界面       |      /run/rmechrevo/daemon.sock        |  - EC / ACPI 串行读写 (Mutex)     |
+|  - 系统托盘与无边框毛玻璃窗口      |      (SO_PEERCRED + Polkit 鉴权)       |  - 物理模式按键监听 (evdev)       |
+|  - 1s 遥测采集（跳过休眠独显）     |                                        |  - 配置防抖持久化与脱机硬件还原   |
+|  - 本地外观偏好 (localStorage)    |                                        |  - 信号安全优雅退出与状态广播     |
 +-----------------------------------+                                        +-----------------------------------+
 ```
 
 ### 1.1 `rmechrevo-daemon`（`src/bin/daemon.rs` → `src/daemon_service.rs`）
 
-- 由 `packaging/linux/rmechrevo-daemon.service` 以 `root` 身份常驻托管；
+- 由 `packaging/linux/rmechrevo-daemon.service` 以 `root` 身份常驻托管（配置 `RuntimeDirectory=rmechrevo`、`RuntimeDirectoryMode=0755` 与 `Restart=on-failure`）；
+- 启动时在受控运行目录 `/run/rmechrevo` 下创建 `/run/rmechrevo/daemon.sock`，对连接客户端强制执行 `SO_PEERCRED` 身份校验与高危操作 Polkit（`com.rmechrevo.system-admin`）/ 管理员组鉴权；
 - 启动时完成 EC 在线握手（`0x0741 = 0x01`），从磁盘恢复上次保存的性能模式、自定义功耗参数、单区 RGB 背光状态与电池充电上限；
-- 所有对 `/proc/acpi/call` 的读写均由 `src/ec/mod.rs` 中的全局 `EC_LOCK: Mutex<()>` 串行化保护，防止遥测线程、快捷键监听线程与前端指令并发读写冲突；
-- 收到 `SIGINT` / `SIGTERM` 或前端 `ExitAndRestoreHardware` 指令时，强制落盘未写入的配置并执行硬件脱机还原（清 `0x0741 = 0x00`、解锁 Win 键与触控板、复位自定义功耗墙与超频偏移，但保留当前键盘背光照明）。
+- 所有对 `/proc/acpi/call` 的读写均由 `src/ec/mod.rs` 中的全局 `EC_LOCK: Mutex<()>` 串行化保护，防止快捷键监听线程与前端指令并发读写冲突；
+- 收到 `SIGINT` / `SIGTERM`（信号处理仅原子置位，由主线程安全执行）或前端 `ExitAndRestoreHardware` 指令时，强制落盘未写入的配置、执行硬件脱机还原（清 `0x0741 = 0x00`、解锁 Win 键与触控板、复位自定义功耗墙与超频偏移，但保留当前键盘背光照明）并清理 Socket 后退出。
 
 ### 1.2 `rmechrevo`（`src/bin/gui.rs` → `src/gui_app.rs`）
 
 - 供桌面用户免 `sudo` 直接启动；若意外通过 `sudo rmechrevo` 调用，会自动探测活跃桌面用户并降权拉起；
 - 启动时自动配置 WebKitGTK 硬件合成加速环境变量，避免软件光栅化掉帧；
-- 后台维护与 `/tmp/rmechrevo.sock` 的断线重连循环，连接建立后主动发送 `GetStatus` 同步全量硬件状态，并接收守护进程每 2 秒广播一次的实时遥测数据。
+- 后台维护与 `/run/rmechrevo/daemon.sock` 的断线重连循环，连接建立后主动发送 `GetStatus` 同步全量硬件状态；
+- 遥测数据由 GUI 进程内置传感线程每秒读取一次（读取 sysfs 电池、温度与风扇信息；在混合输出模式下调用 `nvidia-smi` 前会先检查 NVIDIA PCI 设备的 `power/runtime_status`，若为 `suspended` 则跳过以避免唤醒休眠中的独显），并通过 Tauri `telemetry` 事件推送给前端。
 
 ---
 
 ## 2. Unix Socket IPC 协议
 
-传输层采用本地 Unix Domain Socket（`/tmp/rmechrevo.sock`，权限 `0666`），应用层为每行一条的 **JSON Lines**（定义见 `src/ipc.rs`）：
+传输层采用本地 Unix Domain Socket（`/run/rmechrevo/daemon.sock`，位于受控运行目录 `/run/rmechrevo`，优先绑定 `rmechrevo` 属组 `0660` 并对所有连接强制执行 `SO_PEERCRED` 对端身份校验；高危系统操作额外要求 Polkit `com.rmechrevo.system-admin` 或管理员组鉴权），应用层为每行一条的 **JSON Lines**（上限 `65536` 字节，定义见 `src/ipc.rs`）：
 
 ### 客户端指令（`IpcCommand`）
 
@@ -41,19 +43,20 @@
 | `SetMode { mode }` | 切换四档互斥性能模式（`0` 狂暴 / `1` 均衡 / `2` 办公 / `3` 自定义） |
 | `SetTurboSubMode { sub_mode }` / `SetSilentTurbo { enabled }` | 切换狂暴子模式（`0` 静音狂暴 / `1` 满血狂暴） |
 | `SetFanBoost { enabled }` | 开关一键暴风强冷 |
-| `ApplyCustomTuning { config }` | 下发并保存自定义 CPU 功耗墙、GPU 偏移与双风扇转速 |
+| `SetCustomMode { enabled }` / `SetCustomTuning { config }` | 开关自定义模式并下发保存 CPU 功耗墙、GPU 偏移与双风扇曲线 |
 | `SetRgbPower` / `SetRgbBrightness` / `SetRgbColor` / `SetRgbEffect` | 控制单区 RGB 键盘背光开关、亮度、色彩与灯效 |
 | `SetBatteryLimit { mode }` | 切换 60% / 80% / 100% 充电上限 |
 | `SetWinLock` / `SetTouchpadDisable` / `SetFnLock` | 机身辅助开关控制 |
-| `SetGpuMode` / `SetRuntimeDgpuPower` | 显卡输出模式（MUX）与运行时独显供电控制 |
-| `CheckDrivers` / `InstallDrivers` | 检测与尝试加载 `acpi_call` / `uniwill` 驱动 |
-| `CheckAcpiPatches` / `ApplyAcpiPatches` / `RollbackAcpiPatches` | S3 睡眠 ACPI 补丁检测、部署与回滚 |
-| `CheckHibernateFix` / `ApplyHibernateFix` / `RollbackHibernateFix` | S4 休眠防黑屏加固检测、部署与回滚 |
-| `ExitAndRestoreHardware` | 强制刷盘并还原 EC 脱机独立模式后退出守护 |
+| `SwitchGpuMode { to_direct }` / `SetDgpuRuntimePower { power_on }` | 显卡输出模式（MUX）切换与运行时独显供电控制 |
+| `InstallDrivers` | 尝试安装并加载 `acpi_call` / `uniwill` 驱动 |
+| `InstallAcpiPatches` / `RollbackAcpiPatches` | S3 睡眠 ACPI 补丁部署与回滚 |
+| `InstallHibernateFix` / `RollbackHibernateFix` | S4 休眠防黑屏加固部署与回滚 |
+| `ExitAndRestoreHardware` | 强制刷盘、还原 EC 脱机独立模式并发送 `ShutdownAck` 后退出守护 |
+| `WakeupGui` | 广播唤醒桌面界面事件 |
 
 ### 服务端推送事件（`IpcEvent`）
 
-包含 `FullStatus`、`Telemetry`、`ModeChanged`、`TurboSubModeChanged`、`FanBoostChanged`、`RgbChanged`、`BatteryLimitChanged`、`TuningResult`、`SwitchChanged`、`GpuModeResult`、`DriverInstallResult`、`AcpiPatchResult`、`HibernateFixResult`、`Error`。
+包含 `FullStatus`（含 `gpu_mode_code`、`pending_gpu_mode` 等全量状态字段）、`ModeChanged`、`FanBoostChanged`、`SilentTurboChanged`、`TurboSubModeChanged`、`CustomModeChanged`、`RgbChanged`、`BatteryLimitChanged`、`TuningResult`、`SwitchChanged`、`GpuModeResult`（含 `gpu_mode_code`、`pending_gpu_mode`）、`DriverInstallResult`、`AcpiPatchResult`、`HibernateFixResult`、`Error`、`ShutdownAck`、`WakeupRequested`。
 
 ---
 

@@ -1,9 +1,10 @@
 <!-- Author: Aut520 <aut@autkc.com> | https://github.com/Aut520/rmechrevo | GPL-3.0 -->
 <script setup lang="ts">
+import { ref, watch } from 'vue'
 import { Lock, Unlock, Undo2, Check } from 'lucide-vue-next'
 import type { CustomTuningConfig } from '../../types'
 
-defineProps<{
+const props = defineProps<{
   tuning: CustomTuningConfig
   cpuUnlocked: boolean
   tuningDirty: boolean
@@ -13,12 +14,36 @@ defineProps<{
   busy: boolean
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   (e: 'toggle-cpu-unlock'): void
   (e: 'edit-tuning'): void
   (e: 'restore-tuning'): void
   (e: 'apply-tuning'): void
 }>()
+
+const restoredHint = ref(false)
+
+watch(
+  () => props.tuningDirty,
+  dirty => {
+    if (!dirty) restoredHint.value = false
+  }
+)
+
+function handleEdit() {
+  restoredHint.value = false
+  emit('edit-tuning')
+}
+
+function handleRestore() {
+  restoredHint.value = true
+  emit('restore-tuning')
+}
+
+function handleApply() {
+  restoredHint.value = false
+  emit('apply-tuning')
+}
 </script>
 
 <template>
@@ -35,16 +60,16 @@ defineEmits<{
             <Lock :size="11" />
             <span>120W</span>
           </button>
-          <button class="danger" :class="{ active: cpuUnlocked }" @click="$emit('toggle-cpu-unlock')">
+          <button class="danger" :class="{ active: cpuUnlocked }" @click="!cpuUnlocked && $emit('toggle-cpu-unlock')">
             <Unlock :size="11" />
             <span>140W</span>
           </button>
         </div>
-        <button class="btn btn-secondary btn-sm" @click="$emit('restore-tuning')">
+        <button class="btn btn-secondary btn-sm" @click="handleRestore">
           <Undo2 :size="12" />
           <span>默认</span>
         </button>
-        <button class="btn btn-primary btn-sm" :disabled="busy || !!validation" @click="$emit('apply-tuning')">
+        <button class="btn btn-primary btn-sm" :disabled="busy || !!validation" @click="handleApply">
           <Check :size="12" />
           <span>{{ tuningDirty ? '应用 *' : '应用' }}</span>
         </button>
@@ -52,6 +77,7 @@ defineEmits<{
     </div>
 
     <p v-if="validation" class="val-msg status-err">{{ validation }}</p>
+    <p v-else-if="restoredHint && tuningDirty" class="val-msg status-accent">已重置为默认参数，需点击应用生效</p>
 
     <div class="tuning-grid">
       <div class="tuning-col">
@@ -60,33 +86,33 @@ defineEmits<{
           <div class="slider-top">
             <span>SPL 持续</span>
             <div class="num-wrap">
-              <input type="number" min="35" :max="cpuMaxPl1" v-model.number="tuning.cpu_pl1" @input="$emit('edit-tuning')" />
+              <input type="number" min="35" :max="cpuMaxPl1" v-model.number="tuning.cpu_pl1" @input="handleEdit" />
               <em>W</em>
             </div>
           </div>
-          <input type="range" min="35" :max="cpuMaxPl1" v-model.number="tuning.cpu_pl1" class="glass-range" @input="$emit('edit-tuning')" />
+          <input type="range" min="35" :max="cpuMaxPl1" v-model.number="tuning.cpu_pl1" class="glass-range" @input="handleEdit" />
         </label>
 
         <label class="slider-item" :class="{ alert: cpuUnlocked }">
           <div class="slider-top">
             <span>sPPT 短时</span>
             <div class="num-wrap">
-              <input type="number" min="35" :max="cpuMaxPl2" v-model.number="tuning.cpu_pl2" @input="$emit('edit-tuning')" />
+              <input type="number" min="35" :max="cpuMaxPl2" v-model.number="tuning.cpu_pl2" @input="handleEdit" />
               <em>W</em>
             </div>
           </div>
-          <input type="range" min="35" :max="cpuMaxPl2" v-model.number="tuning.cpu_pl2" class="glass-range" @input="$emit('edit-tuning')" />
+          <input type="range" min="35" :max="cpuMaxPl2" v-model.number="tuning.cpu_pl2" class="glass-range" @input="handleEdit" />
         </label>
 
         <label class="slider-item">
           <div class="slider-top">
             <span>fPPT 峰值</span>
             <div class="num-wrap">
-              <input type="number" min="35" max="215" v-model.number="tuning.cpu_pl4" @input="$emit('edit-tuning')" />
+              <input type="number" min="35" max="215" v-model.number="tuning.cpu_pl4" @input="handleEdit" />
               <em>W</em>
             </div>
           </div>
-          <input type="range" min="35" max="215" v-model.number="tuning.cpu_pl4" class="glass-range" @input="$emit('edit-tuning')" />
+          <input type="range" min="35" max="215" v-model.number="tuning.cpu_pl4" class="glass-range" @input="handleEdit" />
         </label>
       </div>
 
@@ -96,34 +122,61 @@ defineEmits<{
           <div class="slider-top">
             <span>核心频率</span>
             <div class="num-wrap">
-              <input type="number" min="-100" max="250" v-model.number="tuning.gpu_core_offset" @input="$emit('edit-tuning')" />
+              <input type="number" min="-500" max="500" step="1" v-model.number="tuning.gpu_core_offset" @input="handleEdit" />
               <em>MHz</em>
             </div>
           </div>
-          <input type="range" min="-100" max="250" step="5" v-model.number="tuning.gpu_core_offset" class="glass-range" @input="$emit('edit-tuning')" />
+          <input type="range" min="-500" max="500" step="5" v-model.number="tuning.gpu_core_offset" class="glass-range" @input="handleEdit" />
         </label>
 
         <label class="slider-item">
           <div class="slider-top">
             <span>显存频率</span>
             <div class="num-wrap">
-              <input type="number" min="-200" max="1000" v-model.number="tuning.gpu_mem_offset" @input="$emit('edit-tuning')" />
+              <input type="number" min="-1000" max="1500" step="1" v-model.number="tuning.gpu_mem_offset" @input="handleEdit" />
               <em>MHz</em>
             </div>
           </div>
-          <input type="range" min="-200" max="1000" step="25" v-model.number="tuning.gpu_mem_offset" class="glass-range" @input="$emit('edit-tuning')" />
+          <input type="range" min="-1000" max="1500" step="25" v-model.number="tuning.gpu_mem_offset" class="glass-range" @input="handleEdit" />
         </label>
 
         <label class="slider-item">
           <div class="slider-top">
             <span>Dynamic Boost</span>
             <div class="num-wrap">
-              <input type="number" min="0" max="25" v-model.number="tuning.gpu_dynamic_boost" @input="$emit('edit-tuning')" />
+              <input type="number" min="0" max="25" v-model.number="tuning.gpu_dynamic_boost" @input="handleEdit" />
               <em>W</em>
             </div>
           </div>
-          <input type="range" min="0" max="25" step="1" v-model.number="tuning.gpu_dynamic_boost" class="glass-range" @input="$emit('edit-tuning')" />
+          <input type="range" min="0" max="25" step="1" v-model.number="tuning.gpu_dynamic_boost" class="glass-range" @input="handleEdit" />
         </label>
+      </div>
+
+      <div class="tuning-col tuning-fan-col">
+        <div class="col-title">自定义风扇转速</div>
+        <div class="fan-grid">
+          <label class="slider-item">
+            <div class="slider-top">
+              <span>左风扇 (CPU)</span>
+              <div class="num-wrap">
+                <input type="number" min="20" max="100" step="1" v-model.number="tuning.fan_left_duty" @input="handleEdit" />
+                <em>%</em>
+              </div>
+            </div>
+            <input type="range" min="20" max="100" step="1" v-model.number="tuning.fan_left_duty" class="glass-range" @input="handleEdit" />
+          </label>
+
+          <label class="slider-item">
+            <div class="slider-top">
+              <span>右风扇 (GPU)</span>
+              <div class="num-wrap">
+                <input type="number" min="20" max="100" step="1" v-model.number="tuning.fan_right_duty" @input="handleEdit" />
+                <em>%</em>
+              </div>
+            </div>
+            <input type="range" min="20" max="100" step="1" v-model.number="tuning.fan_right_duty" class="glass-range" @input="handleEdit" />
+          </label>
+        </div>
       </div>
     </div>
   </section>
@@ -131,8 +184,8 @@ defineEmits<{
 
 <style scoped>
 .custom-panel {
-  border-color: rgba(255, 255, 255, 0.35);
-  box-shadow: 0 6px 22px rgba(255, 255, 255, 0.08);
+  border-color: var(--custom-border);
+  box-shadow: 0 6px 22px var(--custom-glow);
   animation: fade-in 0.2s ease;
 }
 
@@ -146,8 +199,8 @@ defineEmits<{
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 0 10px rgba(255, 255, 255, 0.9);
+  background: var(--custom-accent);
+  box-shadow: 0 0 8px var(--custom-border);
 }
 
 .head-actions {
@@ -228,8 +281,19 @@ defineEmits<{
   color: var(--text-muted);
 }
 
+.tuning-fan-col {
+  grid-column: 1 / -1;
+}
+
+.fan-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
 @media (max-width: 880px) {
-  .tuning-grid {
+  .tuning-grid,
+  .fan-grid {
     grid-template-columns: 1fr;
   }
 }

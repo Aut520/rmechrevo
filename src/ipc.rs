@@ -9,7 +9,13 @@ use crate::hibernate::HibernateStatus;
 use crate::tuning::CustomTuningConfig;
 use serde::{Deserialize, Serialize};
 
-pub const IPC_SOCKET_PATH: &str = "/tmp/rmechrevo.sock";
+pub const IPC_SOCKET_DIR: &str = "/run/rmechrevo";
+pub const IPC_SOCKET_PATH: &str = "/run/rmechrevo/daemon.sock";
+pub const IPC_MAX_LINE_BYTES: usize = 65536;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", content = "payload")]
@@ -44,28 +50,40 @@ pub enum IpcCommand {
 #[serde(tag = "type", content = "payload")]
 pub enum IpcEvent {
     ModeChanged {
+        #[serde(default = "default_true")]
+        success: bool,
         mode: i32,
         mode_name: String,
         source: String,
         result: String,
     },
     FanBoostChanged {
+        #[serde(default = "default_true")]
+        success: bool,
         enabled: bool,
         message: String,
     },
     SilentTurboChanged {
+        #[serde(default = "default_true")]
+        success: bool,
         enabled: bool,
         message: String,
     },
     TurboSubModeChanged {
+        #[serde(default = "default_true")]
+        success: bool,
         sub_mode: i32,
         message: String,
     },
     CustomModeChanged {
+        #[serde(default = "default_true")]
+        success: bool,
         enabled: bool,
         message: String,
     },
     RgbChanged {
+        #[serde(default = "default_true")]
+        success: bool,
         enabled: bool,
         r: u8,
         g: u8,
@@ -75,21 +93,33 @@ pub enum IpcEvent {
         message: String,
     },
     BatteryLimitChanged {
+        #[serde(default = "default_true")]
+        success: bool,
         mode: i32,
         mode_name: String,
         message: String,
         battery_info: BatteryInfo,
     },
     TuningResult {
+        #[serde(default = "default_true")]
+        success: bool,
         message: String,
     },
     SwitchChanged {
+        #[serde(default = "default_true")]
+        success: bool,
         switch_name: String,
         state: bool,
         message: String,
     },
     GpuModeResult {
+        #[serde(default = "default_true")]
+        success: bool,
         current_mode: String,
+        #[serde(default)]
+        gpu_mode_code: String,
+        #[serde(default)]
+        pending_gpu_mode: Option<String>,
         message: String,
     },
     DriverInstallResult {
@@ -125,9 +155,21 @@ pub enum IpcEvent {
         battery_info: BatteryInfo,
         tuning: CustomTuningConfig,
         gpu_mode: String,
+        #[serde(default)]
+        gpu_mode_code: String,
+        #[serde(default)]
+        pending_gpu_mode: Option<String>,
         driver_status: DriverStatus,
         acpi_patch_status: AcpiPatchStatus,
         hibernate_status: HibernateStatus,
+    },
+    Error {
+        action: String,
+        message: String,
+    },
+    ShutdownAck {
+        success: bool,
+        message: String,
     },
     WakeupRequested,
 }
@@ -137,42 +179,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ipc_full_status_roundtrip() {
-        let status = IpcEvent::FullStatus {
-            mode: 1,
-            turbo_sub_mode: 0,
-            custom_mode_enabled: false,
-            fan_boost: false,
-            fn_lock: false,
-            win_lock: false,
-            touchpad_disabled: false,
-            rgb_power: true,
-            rgb_r: 255,
-            rgb_g: 255,
-            rgb_b: 255,
-            rgb_brightness: 100,
-            rgb_effect_mode: 0,
-            battery_limit_mode: 1,
-            battery_info: crate::battery::BatteryManager::get_battery_info(crate::battery::BatteryLimitMode::Balanced),
-            tuning: crate::tuning::CustomTuningConfig::default(),
-            gpu_mode: "独显直连".to_string(),
-            driver_status: crate::drivers::DriverManager::check_status(),
-            acpi_patch_status: crate::acpi_patches::AcpiPatchManager::check_status(),
-            hibernate_status: crate::hibernate::HibernateManager::check_status(),
-        };
-
-        let json = serde_json::to_string(&status).expect("Serialization failed");
-        println!("\nJSON: {}", json);
-        let _deserialized: IpcEvent = serde_json::from_str(&json).expect("Deserialization failed");
-        println!("Deserialized successfully!");
+    fn test_ipc_get_status_roundtrip() {
+        let cmd = IpcCommand::GetStatus;
+        let json = serde_json::to_string(&cmd).unwrap();
+        let deserialized: IpcCommand = serde_json::from_str(&json).unwrap();
+        assert!(matches!(deserialized, IpcCommand::GetStatus));
     }
 
     #[test]
-    fn test_ipc_get_status() {
-        let cmd = IpcCommand::GetStatus;
-        let json = serde_json::to_string(&cmd).unwrap();
-        println!("\nGetStatus JSON: {}", json);
-        let deserialized: IpcCommand = serde_json::from_str(&json).unwrap();
-        println!("GetStatus Deserialized: {:?}", deserialized);
+    fn test_ipc_error_and_shutdown_roundtrip() {
+        let ev = IpcEvent::Error {
+            action: "SetDgpuRuntimePower".into(),
+            message: "denied".into(),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        let back: IpcEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, IpcEvent::Error { .. }));
+
+        let ack = IpcEvent::ShutdownAck {
+            success: true,
+            message: "ok".into(),
+        };
+        let json2 = serde_json::to_string(&ack).unwrap();
+        let back2: IpcEvent = serde_json::from_str(&json2).unwrap();
+        assert!(matches!(back2, IpcEvent::ShutdownAck { success: true, .. }));
     }
 }

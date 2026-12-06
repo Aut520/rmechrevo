@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>RMechrevo</vendor>
+  <vendor_url>https://github.com/Aut520/rmechrevo</vendor_url>
+
+  <action id="com.rmechrevo.system-admin">
+    <description>RMechrevo 系统级硬件与引导配置</description>
+    <message>执行 RMechrevo 系统级硬件与引导配置需要管理员授权</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

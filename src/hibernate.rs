@@ -58,6 +58,8 @@ impl HibernateManager {
         let all_healthy = kernel_resume_configured
             && (!swap_uuid.is_empty() || !swap_device.is_empty())
             && swap_sufficient
+            && !zram_priority_conflict
+            && dracut_resume_module
             && nvidia_preserve_vram
             && nvidia_tmp_on_disk
             && nvidia_services_ready;
@@ -70,6 +72,8 @@ impl HibernateManager {
             "配置缺陷：NVIDIA 显存未指定持久化落盘目录，休眠快照将写至 tmpfs 内存盘，冷开机掉电后显存清零导致内屏不亮！".to_string()
         } else if zram_priority_conflict {
             "优先级警告：zram 内存盘优先级高于物理 SWAP，休眠快照可能写入断电易失性内存盘，开机唤醒失败！".to_string()
+        } else if !dracut_resume_module {
+            "配置缺陷：initramfs/dracut/mkinitcpio 缺少 resume 恢复模块，开机无法从休眠快照恢复！".to_string()
         } else if !swap_sufficient {
             format!("容量不足：物理 SWAP 容量 ({}GB) 小于整机物理内存 ({}GB)，休眠快照写入将失败！", swap_size_gb, ram_size_gb)
         } else {
@@ -256,6 +260,35 @@ impl HibernateManager {
         String::new()
     }
 
+    fn detect_swapfile_offset(swap_file: &str) -> Result<u64, String> {
+        let out = Command::new("filefrag")
+            .args(["-v", swap_file])
+            .output()
+            .map_err(|e| format!("执行 filefrag 探测 swapfile offset 失败 ({}): {}", swap_file, e))?;
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("filefrag 探测 {} 失败: {}", swap_file, stderr.trim()));
+        }
+
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("0:") {
+                let parts: Vec<&str> = trimmed.split(':').collect();
+                if parts.len() >= 3 {
+                    if let Some(first_num) = parts[2].trim().split("..").next() {
+                        if let Ok(offset) = first_num.trim().parse::<u64>() {
+                            return Ok(offset);
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(format!("未能从 filefrag 输出中解析 {} 的 physical_offset", swap_file))
+    }
+
     fn get_device_major_minor(device: &str) -> String {
         let dev_name = device.trim_start_matches("/dev/");
         let sys_dev_path = format!("/sys/class/block/{}/dev", dev_name);
@@ -335,7 +368,6 @@ impl HibernateManager {
     }
 
     fn detect_initrd_resume_module() -> bool {
-        // A. 检查 dracut.conf.d
         if let Ok(entries) = fs::read_dir("/etc/dracut.conf.d") {
             for entry in entries.flatten() {
                 if let Ok(content) = fs::read_to_string(entry.path()) {
@@ -346,7 +378,6 @@ impl HibernateManager {
             }
         }
 
-        // B. 检查 /etc/dracut.conf
         if let Ok(content) = fs::read_to_string("/etc/dracut.conf") {
             if content.contains("resume") {
                 return true;
@@ -363,7 +394,74 @@ impl HibernateManager {
             }
         }
 
+        if let Ok(content) = fs::read_to_string("/etc/mkinitcpio.conf") {
+            for line in content.lines() {
+                let trim = line.trim();
+                if !trim.starts_with('#') && trim.starts_with("HOOKS=") {
+                    if trim.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "resume") {
+                        return true;
+                    }
+                }
+            }
+        }
+
         false
+    }
+
+    fn command_exists(cmd: &str) -> bool {
+        Command::new("which")
+            .arg(cmd)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn update_grub_config() -> Result<(), String> {
+        if Self::command_exists("update-grub") {
+            let status = Command::new("update-grub")
+                .status()
+                .map_err(|e| format!("执行 update-grub 失败: {}", e))?;
+            if !status.success() {
+                return Err(format!("update-grub 退出码异常: {:?}", status.code()));
+            }
+            return Ok(());
+        }
+
+        if Self::command_exists("grub-mkconfig") {
+            let status = Command::new("grub-mkconfig")
+                .args(["-o", "/boot/grub/grub.cfg"])
+                .status()
+                .map_err(|e| format!("执行 grub-mkconfig 失败: {}", e))?;
+            if !status.success() {
+                return Err(format!("grub-mkconfig 退出码异常: {:?}", status.code()));
+            }
+            return Ok(());
+        }
+
+        Err("未找到 update-grub 或 grub-mkconfig，无法更新 GRUB 引导配置".into())
+    }
+
+    fn rebuild_initrd() -> Result<(), String> {
+        let candidates: [(&str, &[&str]); 3] = [
+            ("dracut", &["-f"]),
+            ("update-initramfs", &["-u"]),
+            ("mkinitcpio", &["-P"]),
+        ];
+
+        for (tool, args) in candidates {
+            if Self::command_exists(tool) {
+                let status = Command::new(tool)
+                    .args(args)
+                    .status()
+                    .map_err(|e| format!("执行 {} 失败: {}", tool, e))?;
+                if !status.success() {
+                    return Err(format!("{} 退出码异常: {:?}", tool, status.code()));
+                }
+                return Ok(());
+            }
+        }
+
+        Err("未找到 dracut、update-initramfs 或 mkinitcpio，无法重建引导映像".into())
     }
 
     pub fn install_hibernate_fix() -> Result<String, String> {
@@ -373,7 +471,15 @@ impl HibernateManager {
             return Err("未能在系统中检测到有效的物理 SWAP 分区 UUID，无法配置内核引导恢复参数。".into());
         }
 
-        println!("[休眠修复] 检测到物理 SWAP 分区: {} (UUID: {})", swap_device, swap_uuid);
+        let is_swapfile = !swap_device.starts_with("/dev/");
+        let resume_params = if is_swapfile {
+            let offset = Self::detect_swapfile_offset(&swap_device)?;
+            format!("resume=UUID={} resume_offset={}", swap_uuid, offset)
+        } else {
+            format!("resume=UUID={}", swap_uuid)
+        };
+
+        println!("[休眠修复] 检测到物理 SWAP: {} ({})", swap_device, resume_params);
 
         let grub_main = Path::new("/etc/default/grub");
         let grub_backup = Path::new("/etc/default/grub.prime-backup");
@@ -386,8 +492,8 @@ impl HibernateManager {
         let _ = fs::create_dir_all(grub_d);
         let grub_cfg_content = format!(
             "# rmechrevo: S4 磁盘休眠唤醒防黑屏专用参数\n\
-             GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT resume=UUID={}\"\n",
-            swap_uuid
+             GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT {}\"\n",
+            resume_params
         );
         fs::write(Self::GRUB_HIBERNATE_CFG, grub_cfg_content)
             .map_err(|e| format!("写入 GRUB 休眠参数失败: {}", e))?;
@@ -415,9 +521,14 @@ options nvidia NVreg_TemporaryFilePath=/var/tmp
         println!("[休眠修复] 成功写入 NVIDIA 显存落盘保护规则: {}", Self::NVIDIA_MODPROBE_CONF);
 
         println!("[休眠修复] 正在启用 NVIDIA 专用休眠与唤醒 systemd 服务...");
-        let _ = Command::new("systemctl")
+        let svc_out = Command::new("systemctl")
             .args(["enable", "nvidia-hibernate.service", "nvidia-resume.service", "nvidia-suspend.service"])
-            .status();
+            .output()
+            .map_err(|e| format!("执行 systemctl enable 失败: {}", e))?;
+        if !svc_out.status.success() {
+            let stderr = String::from_utf8_lossy(&svc_out.stderr);
+            return Err(format!("启用 NVIDIA 休眠服务失败: {}", stderr.trim()));
+        }
 
         let major_minor = Self::get_device_major_minor(&swap_device);
         if !major_minor.is_empty() {
@@ -425,25 +536,19 @@ options nvidia NVreg_TemporaryFilePath=/var/tmp
             println!("[休眠修复] 已将当前内核休眠恢复设备设为: {}", major_minor);
         }
 
-        println!("[休眠修复] 正在执行 update-grub 更新引导菜单...");
-        let grub_res = Command::new("update-grub").status();
-        if let Err(e) = grub_res {
-            eprintln!("[休眠修复] update-grub 执行失败: {}", e);
-        }
+        println!("[休眠修复] 正在更新 GRUB 引导菜单...");
+        Self::update_grub_config()?;
 
-        println!("[休眠修复] 正在重新生成内核启动映像 (dracut -f)...");
-        let dracut_status = Command::new("dracut").arg("-f").status();
-        if dracut_status.is_err() || !dracut_status.unwrap().success() {
-            let _ = Command::new("update-initramfs").arg("-u").status();
-        }
+        println!("[休眠修复] 正在重新生成内核启动映像...");
+        Self::rebuild_initrd()?;
 
         Ok(format!(
             "🎉 S4 磁盘休眠防黑屏链路已成功加固！\n\
-             • 内核引导恢复参数已锁定物理 SWAP: UUID={}\n\
+             • 内核引导恢复参数已锁定物理 SWAP: {}\n\
              • NVIDIA 独显已配置 /var/tmp 显存固态落盘与唤醒服务\n\
              • 启动映像恢复模块已成功打包注入\n\
              系统执行休眠关机再重新开机即可瞬时完美点亮内屏！",
-            swap_uuid
+            resume_params
         ))
     }
 
@@ -453,8 +558,8 @@ options nvidia NVreg_TemporaryFilePath=/var/tmp
         let _ = fs::remove_file(Self::INITRAMFS_RESUME_CONF);
         let _ = fs::remove_file(Self::NVIDIA_MODPROBE_CONF);
 
-        let _ = Command::new("update-grub").status();
-        let _ = Command::new("dracut").arg("-f").status();
+        Self::update_grub_config()?;
+        Self::rebuild_initrd()?;
 
         Ok("休眠修复配置已回滚，系统引导已恢复原生状态。".to_string())
     }

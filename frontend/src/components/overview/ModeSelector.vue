@@ -67,15 +67,15 @@ defineEmits<{
   padding: 3px 10px;
   border-radius: var(--radius-pill);
   font-size: 11.5px;
-  background: rgba(251, 146, 60, 0.22);
-  border: 1px solid rgba(251, 146, 60, 0.5);
-  color: #fed7aa;
+  background: var(--tag-turbo-bg);
+  border: 1px solid var(--tag-turbo-border);
+  color: var(--tag-turbo-text);
 }
 
 .turbo-pill.silent {
-  background: rgba(52, 211, 153, 0.22);
-  border-color: rgba(52, 211, 153, 0.5);
-  color: #a7f3d0;
+  background: var(--tag-success-bg);
+  border-color: var(--tag-success-border);
+  color: var(--tag-success-text);
 }
 
 .modes-grid {
@@ -122,9 +122,9 @@ defineEmits<{
 }
 
 .mode-tile.white.selected {
-  background: rgba(255, 255, 255, 0.2);
-  border-color: rgba(255, 255, 255, 0.62);
-  box-shadow: 0 4px 18px rgba(255, 255, 255, 0.16);
+  background: var(--custom-soft);
+  border-color: var(--custom-border);
+  box-shadow: 0 4px 18px var(--custom-glow);
 }
 
 .mode-icon {
@@ -137,23 +137,23 @@ defineEmits<{
 }
 
 .mode-icon.red {
-  background: rgba(244, 63, 94, 0.2);
-  color: #fb7185;
+  background: rgba(244, 63, 94, 0.18);
+  color: var(--color-danger);
 }
 
 .mode-icon.cyan {
-  background: rgba(56, 189, 248, 0.2);
-  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--color-info);
 }
 
 .mode-icon.green {
-  background: rgba(52, 211, 153, 0.2);
-  color: #34d399;
+  background: rgba(52, 211, 153, 0.18);
+  color: var(--color-success);
 }
 
 .mode-icon.white {
-  background: rgba(255, 255, 255, 0.18);
-  color: #ffffff;
+  background: var(--custom-soft);
+  color: var(--custom-accent);
 }
 
 .tile-text {
@@ -183,22 +183,22 @@ defineEmits<{
 }
 
 .active-dot.red {
-  background: #fb7185;
-  box-shadow: 0 0 8px #fb7185;
+  background: var(--color-danger);
+  box-shadow: 0 0 8px var(--color-danger);
 }
 
 .active-dot.cyan {
-  background: #38bdf8;
-  box-shadow: 0 0 8px #38bdf8;
+  background: var(--color-info);
+  box-shadow: 0 0 8px var(--color-info);
 }
 
 .active-dot.green {
-  background: #34d399;
-  box-shadow: 0 0 8px #34d399;
+  background: var(--color-success);
+  box-shadow: 0 0 8px var(--color-success);
 }
 
 .active-dot.white {
-  background: #ffffff;
-  box-shadow: 0 0 8px rgba(255, 255, 255, 0.9);
+  background: var(--custom-accent);
+  box-shadow: 0 0 8px var(--custom-border);
 }
 </style>

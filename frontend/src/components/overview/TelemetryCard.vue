@@ -95,7 +95,7 @@ const barWidth = computed(() => {
 .bar {
   height: 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--track-bg);
   overflow: hidden;
 }
 

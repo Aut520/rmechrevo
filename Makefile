@@ -57,6 +57,7 @@ install: build
 	@install -Dm 644 icons/32x32.png /usr/share/icons/hicolor/32x32/apps/rmechrevo.png
 	@install -Dm 644 icons/64x64.png /usr/share/icons/hicolor/64x64/apps/rmechrevo.png
 	@install -Dm 644 icons/128x128.png /usr/share/icons/hicolor/128x128/apps/rmechrevo.png
+	@install -Dm 644 icons/128x128@2x.png /usr/share/icons/hicolor/256x256/apps/rmechrevo.png
 	@install -Dm 644 icons/icon.svg /usr/share/icons/hicolor/scalable/apps/rmechrevo.svg
 	@systemctl daemon-reload
 	@systemctl enable --now rmechrevo-daemon.service
@@ -69,6 +70,7 @@ uninstall:
 	@rm -f /usr/share/icons/hicolor/32x32/apps/rmechrevo.png
 	@rm -f /usr/share/icons/hicolor/64x64/apps/rmechrevo.png
 	@rm -f /usr/share/icons/hicolor/128x128/apps/rmechrevo.png
+	@rm -f /usr/share/icons/hicolor/256x256/apps/rmechrevo.png
 	@rm -f /usr/share/icons/hicolor/scalable/apps/rmechrevo.svg
 	@systemctl daemon-reload
 

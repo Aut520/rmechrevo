@@ -8,6 +8,7 @@ import type { RgbState, ColorItem } from '../types'
 const props = defineProps<{
   rgb: RgbState
   fnLock: boolean
+  busy: boolean
 }>()
 
 defineEmits<{
@@ -56,9 +57,11 @@ function isColorSelected(color: ColorItem) {
         <strong>键盘背光</strong>
         <button
           role="switch"
+          :aria-checked="isLit ? 'true' : 'false'"
           aria-label="键盘背光总开关"
           class="ios-toggle"
           :class="{ on: isLit }"
+          :disabled="busy"
           @click="$emit('set-rgb-power', !isLit)"
         >
           <i />
@@ -95,6 +98,7 @@ function isColorSelected(color: ColorItem) {
               :key="name"
               class="capsule-btn"
               :class="{ active: rgb.effect_mode === modeIdx }"
+              :disabled="busy"
               @click="$emit('select-rgb-effect', modeIdx)"
             >
               {{ name }}
@@ -113,6 +117,7 @@ function isColorSelected(color: ColorItem) {
               :key="percent"
               class="capsule-btn"
               :class="{ active: rgb.brightness === percent }"
+              :disabled="busy"
               @click="$emit('set-rgb-brightness', percent)"
             >
               {{ percent }}%
@@ -132,6 +137,7 @@ function isColorSelected(color: ColorItem) {
             class="swatch-btn"
             :class="{ selected: isColorSelected(color) }"
             :title="color.name"
+            :disabled="busy"
             @click="$emit('select-rgb-color', color)"
           >
             <span class="swatch-circle" :style="{ background: color.hex }">
@@ -151,9 +157,11 @@ function isColorSelected(color: ColorItem) {
       <strong>Fn 键翻转</strong>
       <button
         role="switch"
+        :aria-checked="fnLock ? 'true' : 'false'"
         aria-label="Fn 锁定开关"
         class="ios-toggle"
         :class="{ on: fnLock }"
+        :disabled="busy"
         @click="$emit('toggle-fn-lock')"
       >
         <i />
@@ -169,8 +177,8 @@ function isColorSelected(color: ColorItem) {
   gap: 6px;
   padding: 14px;
   border-radius: var(--radius-md);
-  background: rgba(0, 0, 0, 0.34);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--kbd-deck-bg);
+  border: 1px solid var(--kbd-deck-border);
   box-shadow: inset 0 0 22px var(--key-glow);
   opacity: var(--key-opacity);
   transition: opacity 0.25s ease, box-shadow 0.25s ease;

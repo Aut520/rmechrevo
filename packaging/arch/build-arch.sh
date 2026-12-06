@@ -36,10 +36,12 @@ mkdir -p \
     "$DIST_DIR" \
     "$PKG_DIR/usr/bin" \
     "$PKG_DIR/usr/lib/systemd/system" \
+    "$PKG_DIR/usr/share/polkit-1/actions" \
     "$PKG_DIR/usr/share/applications" \
     "$PKG_DIR/usr/share/icons/hicolor/32x32/apps" \
     "$PKG_DIR/usr/share/icons/hicolor/64x64/apps" \
     "$PKG_DIR/usr/share/icons/hicolor/128x128/apps" \
+    "$PKG_DIR/usr/share/icons/hicolor/256x256/apps" \
     "$PKG_DIR/usr/share/icons/hicolor/scalable/apps" \
     "$PKG_DIR/usr/share/licenses/rmechrevo"
 
@@ -50,10 +52,12 @@ fi
 install -m 755 target/release/rmechrevo "$PKG_DIR/usr/bin/rmechrevo"
 install -m 755 target/release/rmechrevo-daemon "$PKG_DIR/usr/bin/rmechrevo-daemon"
 install -m 644 packaging/linux/rmechrevo-daemon.service "$PKG_DIR/usr/lib/systemd/system/rmechrevo-daemon.service"
+install -m 644 packaging/linux/com.rmechrevo.policy "$PKG_DIR/usr/share/polkit-1/actions/com.rmechrevo.policy"
 install -m 644 packaging/linux/rmechrevo.desktop "$PKG_DIR/usr/share/applications/rmechrevo.desktop"
 install -m 644 icons/32x32.png "$PKG_DIR/usr/share/icons/hicolor/32x32/apps/rmechrevo.png"
 install -m 644 icons/64x64.png "$PKG_DIR/usr/share/icons/hicolor/64x64/apps/rmechrevo.png"
 install -m 644 icons/128x128.png "$PKG_DIR/usr/share/icons/hicolor/128x128/apps/rmechrevo.png"
+install -m 644 icons/128x128@2x.png "$PKG_DIR/usr/share/icons/hicolor/256x256/apps/rmechrevo.png"
 install -m 644 icons/icon.svg "$PKG_DIR/usr/share/icons/hicolor/scalable/apps/rmechrevo.svg"
 install -m 644 LICENSE "$PKG_DIR/usr/share/licenses/rmechrevo/LICENSE"
 install -m 644 packaging/arch/rmechrevo.install "$PKG_DIR/.INSTALL"

@@ -24,13 +24,33 @@ impl GpuOutputMode {
             GpuOutputMode::Unknown => "未知模式",
         }
     }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            GpuOutputMode::Direct => "direct",
+            GpuOutputMode::Hybrid => "hybrid",
+            GpuOutputMode::Unknown => "unknown",
+        }
+    }
 }
 
 pub struct GpuModeManager;
 
 impl GpuModeManager {
+    pub fn detect_nvram_mode() -> GpuOutputMode {
+        if let Ok(data) = fs::read(EFIVAR_PATH) {
+            if data.len() >= 0x67 {
+                match data[0x66] {
+                    0x01 => return GpuOutputMode::Direct,
+                    0x00 => return GpuOutputMode::Hybrid,
+                    _ => {}
+                }
+            }
+        }
+        GpuOutputMode::Unknown
+    }
+
     pub fn detect_current_mode() -> GpuOutputMode {
-        // 若连接到 AMD (0x1002) 或 Intel (0x8086)，则是混合输出 (Hybrid)
         if let Ok(entries) = fs::read_dir("/sys/class/drm") {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
@@ -59,17 +79,7 @@ impl GpuModeManager {
             }
         }
 
-        if let Ok(data) = fs::read(EFIVAR_PATH) {
-            if data.len() >= 0x67 {
-                match data[0x66] {
-                    0x01 => return GpuOutputMode::Direct,
-                    0x00 => return GpuOutputMode::Hybrid,
-                    _ => {}
-                }
-            }
-        }
-
-        GpuOutputMode::Unknown
+        Self::detect_nvram_mode()
     }
 
     pub fn switch_mode(target: GpuOutputMode) -> Result<String, String> {
@@ -111,20 +121,23 @@ impl GpuModeManager {
     }
 
     pub fn set_dgpu_runtime_power(power_on: bool) -> Result<String, String> {
-        let acpi_call = Path::new("/proc/acpi/call");
-        if !acpi_call.exists() {
-            return Err("未挂载 /proc/acpi/call，无法通过 ACPI 控制独显供电".into());
+        let ec = crate::ec::EcInterface::new();
+        if Self::detect_current_mode() != GpuOutputMode::Hybrid {
+            return Err(if power_on {
+                "当前为独显直连或显示拓扑未知，无需操作运行时独显供电".into()
+            } else {
+                "当前为独显直连或显示拓扑未知，后端已强制拒绝切断独显供电以防黑屏".into()
+            });
         }
-
         if !power_on {
-            let _ = fs::write(acpi_call, "\\_SB.PCI0.GPP0.PG00._OFF\0");
-            let _ = fs::write(acpi_call, "\\_SB.PCI0.GPP0.PEGP.GC6I\0");
-            let _ = fs::write(acpi_call, "\\_SB.PCI0.GPP0.GSTA\0");
+            ec.acpi_call_raw("\\_SB.PCI0.GPP0.PG00._OFF")?;
+            ec.acpi_call_raw("\\_SB.PCI0.GPP0.PEGP.GC6I")?;
+            ec.acpi_call_raw("\\_SB.PCI0.GPP0.GSTA")?;
             let msg = "已通过 ACPI 彻底切断 NVIDIA 独显回路供电 (iGPU Only 极速省电)".to_string();
             crate::log_debug!("[显卡电源] {}", msg);
             Ok(msg)
         } else {
-            let _ = fs::write(acpi_call, "\\_SB.PCI0.GPP0.PG00._ON\0");
+            ec.acpi_call_raw("\\_SB.PCI0.GPP0.PG00._ON")?;
             let msg = "已恢复 NVIDIA 独显回路供电".to_string();
             crate::log_debug!("[显卡电源] {}", msg);
             Ok(msg)

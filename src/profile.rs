@@ -13,13 +13,18 @@ pub enum PerformanceMode {
 }
 
 impl PerformanceMode {
-    pub fn from_i32(val: i32) -> Self {
+    pub fn try_from_i32(val: i32) -> Option<Self> {
         match val {
-            0 => PerformanceMode::Rage,
-            1 => PerformanceMode::Balanced,
-            2 => PerformanceMode::Office,
-            _ => PerformanceMode::Custom,
+            0 => Some(PerformanceMode::Rage),
+            1 => Some(PerformanceMode::Balanced),
+            2 => Some(PerformanceMode::Office),
+            3 => Some(PerformanceMode::Custom),
+            _ => None,
         }
+    }
+
+    pub fn from_i32(val: i32) -> Self {
+        Self::try_from_i32(val).unwrap_or(PerformanceMode::Balanced)
     }
 
     pub fn to_i32(&self) -> i32 {
@@ -35,7 +40,6 @@ impl PerformanceMode {
         }
     }
 
-    /// 真实 EC 写入基地址 (0x0751)
     pub fn base_ec_val(&self) -> u8 {
         match self {
             PerformanceMode::Rage => 0x10,
@@ -45,7 +49,6 @@ impl PerformanceMode {
         }
     }
 
-    /// EC 模式索引寄存器 (0x07AB 低 5 位 / bit 0~4)
     pub fn ec_mode_index(&self) -> u8 {
         match self {
             PerformanceMode::Rage => 0x02,
@@ -76,22 +79,24 @@ impl ProfileManager {
         }
     }
 
-    /// 切换性能模式 (带 0x0727 自定义标志及 0x07AB 背光亮度位防护)
     pub fn apply_mode(&self, mode: PerformanceMode) -> Result<String, String> {
         let val_mafan = mode.base_ec_val();
         let val_idx = mode.ec_mode_index() & 0x1F;
 
-        if mode == PerformanceMode::Custom {
-            let _ = self.ec.write(ADDR_CUSTOM_ENABLE, FLAG_CUSTOM_ENABLE);
-        } else {
-            let _ = self.ec.write(ADDR_CUSTOM_ENABLE, FLAG_CUSTOM_DISABLE);
-        }
+        let new_ab = self.ec.with_lock(|ec| -> Result<u8, String> {
+            if mode == PerformanceMode::Custom {
+                ec.write(ADDR_CUSTOM_ENABLE, FLAG_CUSTOM_ENABLE)?;
+            } else {
+                ec.write(ADDR_CUSTOM_ENABLE, FLAG_CUSTOM_DISABLE)?;
+            }
 
-        self.ec.write(ADDR_MAFAN, val_mafan)?;
+            ec.write(ADDR_MAFAN, val_mafan)?;
 
-        let cur_ab = self.ec.read(ADDR_MODE_INDEX).unwrap_or(0x80);
-        let new_ab = (cur_ab & 0xE0) | val_idx;
-        let _ = self.ec.write(ADDR_MODE_INDEX, new_ab);
+            let cur_ab = ec.read(ADDR_MODE_INDEX)?;
+            let new_ab = (cur_ab & 0xE0) | val_idx;
+            ec.write(ADDR_MODE_INDEX, new_ab)?;
+            Ok(new_ab)
+        })?;
 
         let msg = format!(
             "成功切换为 {} (EC 0x0751写入0x{:02X}, 0x07AB写入0x{:02X})",
@@ -103,17 +108,26 @@ impl ProfileManager {
         Ok(msg)
     }
 
-    /// 开启：向 0x0767 (FanBoost_Trigger) 写入 0x04 触发双风扇 100% 满血极速狂转
-    /// 关闭：向 0x0751 重写当前性能模式值，覆盖清除强冷，恢复平缓静音转速
     pub fn set_fan_boost(&self, enabled: bool, current_mode: PerformanceMode) -> Result<String, String> {
         if enabled {
-            self.ec.write(ADDR_TRIGGER, FLAG_FAN_BOOST)?;
+            self.ec.with_lock(|ec| -> Result<(), String> {
+                let cur = ec.read(ADDR_TRIGGER)?;
+                let on_val = (cur & !FLAG_WINLOCK_TRIGGER & !FLAG_RGB_TRIGGER) | FLAG_FAN_BOOST;
+                ec.write(ADDR_TRIGGER, on_val)?;
+                Ok(())
+            })?;
 
-            let msg = "暴风强冷已启动！(EC 0x0767 触发器写入 0x04，双风扇 100% 极速狂转)".to_string();
+            let msg = "暴风强冷已启动！(EC 0x0767 置位 0x04，双风扇 100% 极速狂转)".to_string();
             crate::log_debug!("[风扇强冷] {}", msg);
             Ok(msg)
         } else {
-            let _ = self.apply_mode(current_mode);
+            self.ec.with_lock(|ec| -> Result<(), String> {
+                let cur = ec.read(ADDR_TRIGGER)?;
+                let off_val = cur & !FLAG_FAN_BOOST & !FLAG_WINLOCK_TRIGGER & !FLAG_RGB_TRIGGER;
+                ec.write(ADDR_TRIGGER, off_val)?;
+                Ok(())
+            })?;
+            self.apply_mode(current_mode)?;
 
             let msg = format!(
                 "暴风强冷已关闭，恢复 {} 默认转速 (EC 0x0751 写入 0x{:02X})",
@@ -125,7 +139,13 @@ impl ProfileManager {
         }
     }
 
-    /// 获取当前真实的硬件性能模式 (读取 0x0751 主控制字与 0x07AB 辅助校验)
+    pub fn get_fan_boost_status(&self) -> Option<bool> {
+        self.ec
+            .read(ADDR_STATUS_BYTE)
+            .ok()
+            .map(|val| (val & FLAG_STATUS_FAN_BOOST) != 0)
+    }
+
     pub fn get_current_mode(&self) -> PerformanceMode {
         if let Ok(val) = self.ec.read(ADDR_MAFAN) {
             match val {
@@ -155,4 +175,3 @@ impl Default for ProfileManager {
         Self::new()
     }
 }
-

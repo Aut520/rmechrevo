@@ -69,7 +69,7 @@ defineEmits<{
 }
 
 .win-btn.close:hover {
-  background: rgba(248, 113, 113, 0.28);
-  color: #fee2e2;
+  background: rgba(239, 68, 68, 0.85);
+  color: #ffffff;
 }
 </style>

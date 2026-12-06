@@ -5,6 +5,8 @@ import { Monitor, Cpu, Check } from 'lucide-vue-next'
 
 const props = defineProps<{
   gpuMode: string
+  gpuModeCode: string
+  pendingGpuMode: string | null
   busy: boolean
 }>()
 
@@ -12,24 +14,43 @@ defineEmits<{
   (e: 'confirm-action', title: string, detail: string, action: string, payload?: Record<string, any>): void
 }>()
 
-const isDirectMode = computed(() => props.gpuMode.includes('独显') || props.gpuMode.includes('直连'))
+const isDirect = computed(() => props.gpuModeCode === 'direct')
+const isHybrid = computed(() => props.gpuModeCode === 'hybrid' || props.gpuModeCode === 'integrated_only')
+const directDisabled = computed(() => props.busy || (isDirect.value && !props.pendingGpuMode))
+const hybridDisabled = computed(() => props.busy || (isHybrid.value && !props.pendingGpuMode))
+const gpuTagClass = computed(() => {
+  if (isDirect.value) return 'direct'
+  if (isHybrid.value) return 'hybrid'
+  return 'unknown'
+})
+const gpuTagText = computed(() => {
+  if (isDirect.value) return '独显直连'
+  if (props.gpuModeCode === 'integrated_only') return '纯核显'
+  if (props.gpuModeCode === 'hybrid') return '混合输出'
+  return props.gpuMode || '检测中...'
+})
 </script>
 
 <template>
   <section class="glass-card gpu-card">
     <div class="card-head">
       <strong>显卡输出 (MUX)</strong>
-      <span class="gpu-tag" :class="isDirectMode ? 'direct' : 'hybrid'">
-        <i />
-        {{ isDirectMode ? '独显直连' : '混合输出' }}
-      </span>
+      <div class="gpu-tags">
+        <span v-if="pendingGpuMode" class="pending-badge">
+          待重启切换至 {{ pendingGpuMode }}
+        </span>
+        <span class="gpu-tag" :class="gpuTagClass">
+          <i />
+          {{ gpuTagText }}
+        </span>
+      </div>
     </div>
 
     <div class="mux-grid">
       <button
         class="mux-option"
-        :class="{ active: isDirectMode }"
-        :disabled="busy || isDirectMode"
+        :class="{ active: isDirect }"
+        :disabled="directDisabled"
         @click="
           $emit(
             'confirm-action',
@@ -44,7 +65,7 @@ const isDirectMode = computed(() => props.gpuMode.includes('独显') || props.gp
           <div class="mux-icon direct">
             <Monitor :size="18" />
           </div>
-          <Check v-if="isDirectMode" :size="15" class="mux-check" />
+          <Check v-if="isDirect" :size="15" class="mux-check" />
         </div>
         <strong>独显直连</strong>
         <small>dGPU Only</small>
@@ -52,8 +73,8 @@ const isDirectMode = computed(() => props.gpuMode.includes('独显') || props.gp
 
       <button
         class="mux-option"
-        :class="{ active: !isDirectMode }"
-        :disabled="busy || !isDirectMode"
+        :class="{ active: isHybrid }"
+        :disabled="hybridDisabled"
         @click="
           $emit(
             'confirm-action',
@@ -68,7 +89,7 @@ const isDirectMode = computed(() => props.gpuMode.includes('独显') || props.gp
           <div class="mux-icon hybrid">
             <Cpu :size="18" />
           </div>
-          <Check v-if="!isDirectMode" :size="15" class="mux-check" />
+          <Check v-if="isHybrid" :size="15" class="mux-check" />
         </div>
         <strong>混合输出</strong>
         <small>Hybrid Optimus</small>
@@ -99,23 +120,52 @@ const isDirectMode = computed(() => props.gpuMode.includes('独显') || props.gp
 }
 
 .gpu-tag.direct {
-  background: rgba(56, 189, 248, 0.18);
-  border: 1px solid rgba(56, 189, 248, 0.42);
-  color: #bae6fd;
+  background: var(--tag-info-bg);
+  border: 1px solid var(--tag-info-border);
+  color: var(--tag-info-text);
 }
 
 .gpu-tag.direct i {
-  background: #38bdf8;
+  background: var(--color-info);
 }
 
 .gpu-tag.hybrid {
-  background: rgba(52, 211, 153, 0.18);
-  border: 1px solid rgba(52, 211, 153, 0.42);
-  color: #a7f3d0;
+  background: var(--tag-success-bg);
+  border: 1px solid var(--tag-success-border);
+  color: var(--tag-success-text);
+}
+
+.gpu-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pending-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--tag-warning-bg);
+  border: 1px solid var(--tag-warning-border);
+  color: var(--tag-warning-text);
+}
+
+.gpu-tag.unknown {
+  background: var(--tag-muted-bg);
+  border: 1px solid var(--tag-muted-border);
+  color: var(--tag-muted-text);
+}
+
+.gpu-tag.unknown i {
+  background: var(--tag-muted-text);
 }
 
 .gpu-tag.hybrid i {
-  background: #34d399;
+  background: var(--color-success);
 }
 
 .mux-grid {
@@ -170,13 +220,13 @@ const isDirectMode = computed(() => props.gpuMode.includes('独显') || props.gp
 }
 
 .mux-icon.direct {
-  background: rgba(56, 189, 248, 0.2);
-  color: #38bdf8;
+  background: var(--tag-info-bg);
+  color: var(--color-info);
 }
 
 .mux-icon.hybrid {
-  background: rgba(52, 211, 153, 0.2);
-  color: #34d399;
+  background: var(--tag-success-bg);
+  color: var(--color-success);
 }
 
 .mux-check {

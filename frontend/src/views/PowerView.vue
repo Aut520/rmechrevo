@@ -17,6 +17,8 @@ const props = defineProps<{
   batteryInfo: BatteryInfo
   batteryLimitMode: number
   gpuMode: string
+  gpuModeCode: string
+  pendingGpuMode: string | null
   busy: boolean
 }>()
 
@@ -26,7 +28,26 @@ defineEmits<{
   (e: 'confirm-action', title: string, detail: string, action: string, payload?: Record<string, any>): void
 }>()
 
-const isDirectGpu = computed(() => props.gpuMode.includes('直连') || props.gpuMode.includes('独显'))
+const isDirectGpu = computed(() => props.gpuModeCode === 'direct')
+const canControlRuntimeDgpu = computed(() => props.gpuModeCode === 'hybrid' || props.gpuModeCode === 'integrated_only')
+const hybridMuxDisabled = computed(() => props.busy || (canControlRuntimeDgpu.value && !props.pendingGpuMode))
+const directMuxDisabled = computed(() => props.busy || (isDirectGpu.value && !props.pendingGpuMode))
+const hasBattery = computed(() =>
+  props.batteryInfo.charge_design_mah > 0 ||
+  props.batteryInfo.charge_full_mah > 0 ||
+  props.batteryInfo.voltage > 0 ||
+  props.batteryInfo.capacity > 0
+)
+const runtimeDgpuStatusText = computed(() => {
+  if (isDirectGpu.value) return '直连锁定'
+  if (canControlRuntimeDgpu.value) return '混合可用'
+  return '模式未知'
+})
+const runtimeDgpuStatusClass = computed(() => {
+  if (isDirectGpu.value) return 'status-warn'
+  if (canControlRuntimeDgpu.value) return 'status-ok'
+  return 'status-err'
+})
 </script>
 
 <template>
@@ -35,14 +56,16 @@ const isDirectGpu = computed(() => props.gpuMode.includes('直连') || props.gpu
       <section class="glass-card bat-hero">
         <div class="card-head">
           <strong>电池状态</strong>
-          <button class="btn btn-secondary btn-sm" @click="$emit('refresh-status')">
+          <button class="btn btn-secondary btn-sm" :disabled="busy" @click="$emit('refresh-status')">
             <RefreshCw :size="12" :class="{ spinning: busy }" />
             <span>刷新</span>
           </button>
         </div>
 
         <div class="bat-main">
-          <div class="bat-pct tabular">{{ batteryInfo.capacity }}<small>%</small></div>
+          <div class="bat-pct tabular">
+            {{ hasBattery ? batteryInfo.capacity : '--' }}<small v-if="hasBattery">%</small>
+          </div>
           <span class="bat-badge" :class="batteryInfo.is_ac_online ? 'ac' : 'dc'">
             <BatteryCharging :size="13" />
             {{ batteryInfo.status }}
@@ -52,19 +75,19 @@ const isDirectGpu = computed(() => props.gpuMode.includes('直连') || props.gpu
         <div class="bat-metrics">
           <div class="mini-cell">
             <span>电压</span>
-            <strong class="tabular">{{ batteryInfo.voltage.toFixed(2) }} V</strong>
+            <strong class="tabular">{{ batteryInfo.voltage > 0 ? `${batteryInfo.voltage.toFixed(2)} V` : '--' }}</strong>
           </div>
           <div class="mini-cell">
             <span>功率</span>
-            <strong class="tabular">{{ batteryInfo.power_w.toFixed(1) }} W</strong>
+            <strong class="tabular">{{ hasBattery ? `${batteryInfo.power_w.toFixed(1)} W` : '--' }}</strong>
           </div>
           <div class="mini-cell">
             <span>健康度</span>
-            <strong class="tabular status-ok">{{ batteryInfo.health_percent }}% · {{ batteryInfo.cycle_count }}次</strong>
+            <strong class="tabular status-ok">{{ hasBattery ? `${batteryInfo.health_percent}% · ${batteryInfo.cycle_count}次` : '--' }}</strong>
           </div>
           <div class="mini-cell">
             <span>容量</span>
-            <strong class="tabular">{{ (batteryInfo.charge_full_mah / 1000).toFixed(1) }} / {{ (batteryInfo.charge_design_mah / 1000).toFixed(1) }} Ah</strong>
+            <strong class="tabular">{{ (batteryInfo.charge_full_mah > 0 || batteryInfo.charge_design_mah > 0) ? `${(batteryInfo.charge_full_mah / 1000).toFixed(1)} / ${(batteryInfo.charge_design_mah / 1000).toFixed(1)} Ah` : '--' }}</strong>
           </div>
         </div>
       </section>
@@ -82,6 +105,7 @@ const isDirectGpu = computed(() => props.gpuMode.includes('直连') || props.gpu
               :key="b.mode"
               class="limit-card"
               :class="{ selected: batteryLimitMode === b.mode }"
+              :disabled="busy"
               @click="$emit('select-battery-limit', b.mode)"
             >
               <div class="limit-head">
@@ -98,17 +122,22 @@ const isDirectGpu = computed(() => props.gpuMode.includes('直连') || props.gpu
             <div class="ctrl-info">
               <strong>显卡输出 (MUX)</strong>
               <span class="status-accent">{{ gpuMode }}</span>
+              <span v-if="pendingGpuMode" class="status-warn">待重启生效：{{ pendingGpuMode }}</span>
             </div>
             <div class="ctrl-btns">
               <button
-                class="btn btn-secondary btn-sm"
+                class="btn btn-sm"
+                :class="canControlRuntimeDgpu ? 'btn-primary' : 'btn-secondary'"
+                :disabled="hybridMuxDisabled"
                 @click="$emit('confirm-action', '切换为混合输出 (Optimus)', '写入 MUX NVRAM，重启后生效。', 'SwitchGpuMode', { to_direct: false })"
               >
                 <Monitor :size="13" />
                 <span>混合输出</span>
               </button>
               <button
-                class="btn btn-primary btn-sm"
+                class="btn btn-sm"
+                :class="isDirectGpu ? 'btn-primary' : 'btn-secondary'"
+                :disabled="directMuxDisabled"
                 @click="$emit('confirm-action', '切换为独显直连', '写入 MUX NVRAM，重启后生效。', 'SwitchGpuMode', { to_direct: true })"
               >
                 <Maximize2 :size="13" />
@@ -120,13 +149,14 @@ const isDirectGpu = computed(() => props.gpuMode.includes('直连') || props.gpu
           <div class="ctrl-row">
             <div class="ctrl-info">
               <strong>运行时独显供电</strong>
-              <span :class="isDirectGpu ? 'status-warn' : 'status-ok'">
-                {{ isDirectGpu ? '直连锁定' : '混合可用' }}
+              <span :class="runtimeDgpuStatusClass">
+                {{ runtimeDgpuStatusText }}
               </span>
             </div>
             <div class="ctrl-btns">
               <button
                 class="btn btn-primary btn-sm"
+                :disabled="!canControlRuntimeDgpu || busy"
                 @click="$emit('confirm-action', '恢复独显供电', '重新接通 RTX 独立显卡 ACPI 供电。', 'SetDgpuRuntimePower', { power_on: true })"
               >
                 <Zap :size="13" />
@@ -134,7 +164,7 @@ const isDirectGpu = computed(() => props.gpuMode.includes('直连') || props.gpu
               </button>
               <button
                 class="btn btn-secondary btn-sm"
-                :disabled="isDirectGpu"
+                :disabled="!canControlRuntimeDgpu || busy"
                 @click="$emit('confirm-action', '切断独显供电', '断开 RTX 独显供电，仅以核显低功耗运行。', 'SetDgpuRuntimePower', { power_on: false })"
               >
                 <ZapOff :size="13" />
@@ -196,23 +226,15 @@ const isDirectGpu = computed(() => props.gpuMode.includes('直连') || props.gpu
 }
 
 .bat-badge.ac {
-  background: rgba(52, 211, 153, 0.2);
-  color: #a7f3d0;
+  background: var(--tag-success-bg);
+  border: 1px solid var(--tag-success-border);
+  color: var(--tag-success-text);
 }
 
 .bat-badge.dc {
-  background: rgba(251, 191, 36, 0.2);
-  color: #fde68a;
-}
-
-:global(:root[data-theme="light"]) .bat-badge.ac {
-  background: rgba(5, 150, 105, 0.16);
-  color: #047857;
-}
-
-:global(:root[data-theme="light"]) .bat-badge.dc {
-  background: rgba(217, 119, 6, 0.16);
-  color: #b45309;
+  background: var(--tag-warning-bg);
+  border: 1px solid var(--tag-warning-border);
+  color: var(--tag-warning-text);
 }
 
 .bat-metrics {

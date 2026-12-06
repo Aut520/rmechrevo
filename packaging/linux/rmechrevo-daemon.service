@@ -10,8 +10,10 @@ After=multi-user.target
 [Service]
 Type=simple
 User=root
+RuntimeDirectory=rmechrevo
+RuntimeDirectoryMode=0750
 ExecStart=/usr/bin/rmechrevo-daemon
-Restart=always
+Restart=on-failure
 RestartSec=3
 StandardOutput=journal
 StandardError=journal

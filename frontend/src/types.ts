@@ -6,6 +6,8 @@ import type { Component } from 'vue'
 
 export type Tab = 'overview' | 'keyboard' | 'power' | 'system'
 
+export type GpuModeCode = 'direct' | 'hybrid' | 'integrated_only' | 'unknown'
+
 export interface Telemetry {
   cpu_temp: number | null
   gpu_temp: number | null
@@ -101,6 +103,8 @@ export interface SystemInfo {
   cpu_name: string
   gpu_name: string
   gpu_mode?: string
+  gpu_mode_code?: GpuModeCode
+  pending_gpu_mode?: string | null
   is_uniwill_loaded: boolean
   has_hwmon_fans: boolean
   has_acpi_call: boolean

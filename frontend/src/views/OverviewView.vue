@@ -15,6 +15,8 @@ defineProps<{
   winLock: boolean
   touchpadDisabled: boolean
   gpuMode: string
+  gpuModeCode: string
+  pendingGpuMode: string | null
   tuning: CustomTuningConfig
   cpuUnlocked: boolean
   tuningDirty: boolean
@@ -78,6 +80,8 @@ defineEmits<{
       />
       <TopologyBanner
         :gpu-mode="gpuMode"
+        :gpu-mode-code="gpuModeCode"
+        :pending-gpu-mode="pendingGpuMode"
         :busy="busy"
         @confirm-action="(title, detail, action, payload) => $emit('confirm-action', title, detail, action, payload)"
       />
