@@ -87,7 +87,9 @@ defineEmits<{
             </div>
             <div class="info-row">
               <span>物理按键</span>
-              <strong class="status-ok tabular">{{ driverStatus.hotkey_device || '就绪' }}</strong>
+              <strong :class="driverStatus.hotkey_ready ? 'status-ok' : 'status-muted'" class="tabular">
+                {{ driverStatus.hotkey_ready ? (driverStatus.hotkey_device || '就绪') : '未检测到' }}
+              </strong>
             </div>
           </div>
         </div>
@@ -112,7 +114,9 @@ defineEmits<{
             </div>
             <div class="info-row">
               <span>SWAP</span>
-              <strong class="status-ok tabular">{{ hibernateStatus.swap_size_gb }}G / {{ hibernateStatus.ram_size_gb }}G</strong>
+              <strong :class="hibernateStatus.swap_sufficient && !hibernateStatus.zram_priority_conflict ? 'status-ok' : 'status-warn'" class="tabular">
+                {{ hibernateStatus.swap_size_gb }}G / {{ hibernateStatus.ram_size_gb }}G
+              </strong>
             </div>
             <div class="info-row">
               <span>显存落盘</span>

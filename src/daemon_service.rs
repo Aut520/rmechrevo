@@ -237,6 +237,12 @@ fn validate_custom_tuning(cfg: &CustomTuningConfig) -> Result<(), String> {
     if !(35..=215).contains(&cfg.cpu_pl4) {
         return Err(format!("CPU PL4 超出有效范围 (35..=215): {}", cfg.cpu_pl4));
     }
+    if cfg.cpu_pl1 > cfg.cpu_pl2 || cfg.cpu_pl2 > cfg.cpu_pl4 {
+        return Err(format!(
+            "功耗墙顺序非法: 必须满足 cpu_pl1 ({}) <= cpu_pl2 ({}) <= cpu_pl4 ({})",
+            cfg.cpu_pl1, cfg.cpu_pl2, cfg.cpu_pl4
+        ));
+    }
     if !(-500..=500).contains(&cfg.gpu_core_offset) {
         return Err(format!("GPU 核心频率偏移超出有效范围 (-500..=500): {}", cfg.gpu_core_offset));
     }
@@ -255,94 +261,201 @@ fn validate_custom_tuning(cfg: &CustomTuningConfig) -> Result<(), String> {
     Ok(())
 }
 
+struct ModeRuntimeState<'a> {
+    current_mode: &'a Mutex<PerformanceMode>,
+    fan_boost: &'a Mutex<bool>,
+    turbo_sub_mode: &'a Mutex<i32>,
+    custom_mode_enabled: &'a Mutex<bool>,
+    custom_tuning: &'a Mutex<CustomTuningConfig>,
+    app_config_storage: &'a Mutex<crate::config::AppConfig>,
+}
+
+fn current_gpu_display(dgpu_runtime_off: &AtomicBool) -> (GpuOutputMode, String, String) {
+    let actual = GpuModeManager::detect_current_mode();
+    match actual {
+        GpuOutputMode::Hybrid if dgpu_runtime_off.load(Ordering::SeqCst) => (
+            actual,
+            "纯核显省电 (独显断电)".to_string(),
+            "integrated_only".to_string(),
+        ),
+        GpuOutputMode::Direct => {
+            dgpu_runtime_off.store(false, Ordering::SeqCst);
+            (actual, actual.name().to_string(), actual.code().to_string())
+        }
+        _ => (actual, actual.name().to_string(), actual.code().to_string()),
+    }
+}
+
+fn log_restore_step(step: &str, res: Result<(), String>) {
+    if let Err(e) = res {
+        crate::log_error!("[Daemon] 脱机还原步骤失败 ({}): {}", step, e);
+    }
+}
+
+fn apply_mode_transition(
+    state: &ModeRuntimeState<'_>,
+    profile_mgr: &ProfileManager,
+    tuning_mgr: &TuningManager,
+    target_mode: PerformanceMode,
+    new_tuning: Option<CustomTuningConfig>,
+    clients: &Arc<Mutex<Vec<UnixStream>>>,
+    source: &str,
+) -> Result<(String, String), String> {
+    let old_mode = *state.current_mode.lock().unwrap();
+    let was_custom = *state.custom_mode_enabled.lock().unwrap() || old_mode == PerformanceMode::Custom;
+    let old_tuning = state.custom_tuning.lock().unwrap().clone();
+    let target_is_custom = target_mode == PerformanceMode::Custom;
+    let active_tuning = new_tuning.clone().unwrap_or_else(|| old_tuning.clone());
+
+    let (mode_msg, tuning_msg) = if target_is_custom {
+        tuning_mgr.set_silent_turbo(false)?;
+        let res = tuning_mgr
+            .apply_tuning(&active_tuning)
+            .and_then(|t_msg| profile_mgr.apply_mode(PerformanceMode::Custom).map(|m_msg| (m_msg, t_msg)));
+        match res {
+            Ok(msgs) => msgs,
+            Err(e) => {
+                if was_custom {
+                    if new_tuning.is_some() {
+                        if let Err(re) = tuning_mgr.apply_tuning(&old_tuning) {
+                            crate::log_error!("[性能模式] 回滚旧自定义调优失败: {}", re);
+                        }
+                    }
+                } else {
+                    if let Err(re) = tuning_mgr.enable_custom_mode(false) {
+                        crate::log_error!("[性能模式] 回滚关闭自定义模式失败: {}", re);
+                    }
+                    if let Err(re) = profile_mgr.apply_mode(old_mode) {
+                        crate::log_error!("[性能模式] 回滚原性能模式失败: {}", re);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        if was_custom {
+            tuning_mgr.enable_custom_mode(false)?;
+        }
+        if target_mode != PerformanceMode::Rage {
+            tuning_mgr.set_silent_turbo(false)?;
+        }
+        match profile_mgr.apply_mode(target_mode) {
+            Ok(m_msg) => (m_msg, String::new()),
+            Err(e) => {
+                if was_custom {
+                    if let Err(re) = tuning_mgr.apply_tuning(&old_tuning) {
+                        crate::log_error!("[性能模式] 回滚自定义调优失败: {}", re);
+                    }
+                    if let Err(re) = profile_mgr.apply_mode(PerformanceMode::Custom) {
+                        crate::log_error!("[性能模式] 回滚自定义模式失败: {}", re);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    };
+
+    if let Some(cfg_to_store) = new_tuning.as_ref() {
+        *state.custom_tuning.lock().unwrap() = cfg_to_store.clone();
+    }
+    *state.current_mode.lock().unwrap() = target_mode;
+    *state.custom_mode_enabled.lock().unwrap() = target_is_custom;
+    if target_mode != PerformanceMode::Rage {
+        *state.turbo_sub_mode.lock().unwrap() = 1;
+    }
+    let was_boost = {
+        let mut fb = state.fan_boost.lock().unwrap();
+        let prev = *fb;
+        *fb = false;
+        prev
+    };
+    {
+        let mut cfg = state.app_config_storage.lock().unwrap();
+        cfg.performance_mode = target_mode.to_i32();
+        cfg.fan_boost = false;
+        if target_mode != PerformanceMode::Rage {
+            cfg.turbo_sub_mode = 1;
+        }
+        if let Some(cfg_to_store) = new_tuning {
+            cfg.custom_tuning = cfg_to_store;
+        }
+        cfg.mark_dirty();
+    }
+
+    broadcast_event(
+        clients,
+        &IpcEvent::ModeChanged {
+            success: true,
+            mode: target_mode.to_i32(),
+            mode_name: target_mode.name().to_string(),
+            source: source.to_string(),
+            result: if target_is_custom {
+                "已应用自定义性能参数".to_string()
+            } else {
+                mode_msg.clone()
+            },
+        },
+    );
+    if was_boost {
+        broadcast_event(
+            clients,
+            &IpcEvent::FanBoostChanged {
+                success: true,
+                enabled: false,
+                message: "切换性能模式，暴风强冷已退出".into(),
+            },
+        );
+    }
+
+    Ok((mode_msg, tuning_msg))
+}
+
 fn start_hotkey_listener(
     clients: Arc<Mutex<Vec<UnixStream>>>,
+    mode_op_lock: Arc<Mutex<()>>,
     current_mode: Arc<Mutex<PerformanceMode>>,
     fan_boost: Arc<Mutex<bool>>,
     turbo_sub_mode: Arc<Mutex<i32>>,
     custom_mode_enabled: Arc<Mutex<bool>>,
+    custom_tuning: Arc<Mutex<CustomTuningConfig>>,
     app_config_storage: Arc<Mutex<crate::config::AppConfig>>,
     profile_mgr: Arc<ProfileManager>,
     tuning_mgr: Arc<TuningManager>,
 ) -> HotkeyStatus {
     let (_listener, status) = HotkeyListener::start(move || {
-        let (old_mode, was_custom, was_rage, next_mode) = {
-            let m = current_mode.lock().unwrap();
-            let prev = *m;
-            let cur_hw = profile_mgr.get_current_mode();
-            let next = cur_hw.next();
-            (prev, prev == PerformanceMode::Custom, prev == PerformanceMode::Rage, next)
-        };
-
-        if was_custom {
-            let _ = tuning_mgr.enable_custom_mode(false);
-        }
-        if was_rage && next_mode != PerformanceMode::Rage {
-            let _ = tuning_mgr.set_silent_turbo(false);
-        }
+        let _op_guard = mode_op_lock.lock().unwrap();
+        let old_mode = *current_mode.lock().unwrap();
+        let cur_hw = profile_mgr.get_current_mode();
+        let next_mode = cur_hw.next();
 
         crate::log_debug!("[物理按键] 切换模式 -> {}", next_mode.name());
-        match profile_mgr.apply_mode(next_mode) {
-            Ok(msg) => {
-                {
-                    let mut m = current_mode.lock().unwrap();
-                    *m = next_mode;
-                }
-                if was_custom {
-                    *custom_mode_enabled.lock().unwrap() = false;
-                }
-                if next_mode != PerformanceMode::Rage {
-                    *turbo_sub_mode.lock().unwrap() = 1;
-                }
-                let was_boost = {
-                    let mut fb = fan_boost.lock().unwrap();
-                    let prev = *fb;
-                    *fb = false;
-                    prev
-                };
-                {
-                    let mut cfg = app_config_storage.lock().unwrap();
-                    cfg.performance_mode = next_mode.to_i32();
-                    cfg.fan_boost = false;
-                    if next_mode != PerformanceMode::Rage {
-                        cfg.turbo_sub_mode = 1;
-                    }
-                    cfg.mark_dirty();
-                }
-
-                broadcast_event(
-                    &clients,
-                    &IpcEvent::ModeChanged {
-                        success: true,
-                        mode: next_mode.to_i32(),
-                        mode_name: next_mode.name().to_string(),
-                        source: "机身物理按键".to_string(),
-                        result: msg,
-                    },
-                );
-                if was_boost {
-                    broadcast_event(
-                        &clients,
-                        &IpcEvent::FanBoostChanged {
-                            success: true,
-                            enabled: false,
-                            message: "切换性能模式，暴风强冷已退出".into(),
-                        },
-                    );
-                }
-            }
-            Err(e) => {
-                broadcast_event(
-                    &clients,
-                    &IpcEvent::ModeChanged {
-                        success: false,
-                        mode: old_mode.to_i32(),
-                        mode_name: old_mode.name().to_string(),
-                        source: "机身物理按键".to_string(),
-                        result: e,
-                    },
-                );
-            }
+        let refs = ModeRuntimeState {
+            current_mode: &current_mode,
+            fan_boost: &fan_boost,
+            turbo_sub_mode: &turbo_sub_mode,
+            custom_mode_enabled: &custom_mode_enabled,
+            custom_tuning: &custom_tuning,
+            app_config_storage: &app_config_storage,
+        };
+        if let Err(e) = apply_mode_transition(
+            &refs,
+            &profile_mgr,
+            &tuning_mgr,
+            next_mode,
+            None,
+            &clients,
+            "机身物理按键",
+        ) {
+            broadcast_event(
+                &clients,
+                &IpcEvent::ModeChanged {
+                    success: false,
+                    mode: old_mode.to_i32(),
+                    mode_name: old_mode.name().to_string(),
+                    source: "机身物理按键".to_string(),
+                    result: e,
+                },
+            );
         }
     });
     status
@@ -381,6 +494,8 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let pending_gpu_mode: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(init_pending_gpu));
+    let dgpu_runtime_off = Arc::new(AtomicBool::new(false));
+    let mode_op_lock = Arc::new(Mutex::new(()));
     let app_config_storage = Arc::new(Mutex::new(saved_cfg.clone()));
     let _ = ACTIVE_CONFIG.set(Arc::clone(&app_config_storage));
     let clients: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
@@ -479,10 +594,12 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
 
     let hotkey_status = start_hotkey_listener(
         Arc::clone(&clients),
+        Arc::clone(&mode_op_lock),
         Arc::clone(&current_mode),
         Arc::clone(&fan_boost),
         Arc::clone(&turbo_sub_mode),
         Arc::clone(&custom_mode_enabled),
+        Arc::clone(&custom_tuning),
         Arc::clone(&app_config_storage),
         Arc::clone(&profile_mgr),
         Arc::clone(&tuning_mgr),
@@ -528,7 +645,7 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                 let tuning_val = custom_tuning.lock().unwrap().clone();
                 let ds_val = driver_status.lock().unwrap().clone();
                 let is_custom_on = *custom_mode_enabled.lock().unwrap();
-                let cur_gpu = GpuModeManager::detect_current_mode();
+                let (_, cur_gpu_name, cur_gpu_code) = current_gpu_display(&dgpu_runtime_off);
                 let pending_gpu = pending_gpu_mode.lock().unwrap().clone();
 
                 let initial_status = IpcEvent::FullStatus {
@@ -548,8 +665,8 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                     battery_limit_mode: bat_m.to_i32(),
                     battery_info: BatteryManager::get_battery_info(bat_m),
                     tuning: tuning_val,
-                    gpu_mode: cur_gpu.name().to_string(),
-                    gpu_mode_code: cur_gpu.code().to_string(),
+                    gpu_mode: cur_gpu_name,
+                    gpu_mode_code: cur_gpu_code,
                     pending_gpu_mode: pending_gpu,
                     driver_status: ds_val,
                     acpi_patch_status: AcpiPatchManager::check_status(),
@@ -566,6 +683,7 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                 drop(client_list);
 
                 let clients_for_worker = Arc::clone(&clients);
+                let mode_op_worker = Arc::clone(&mode_op_lock);
                 let mode_for_worker = Arc::clone(&current_mode);
                 let fan_for_worker = Arc::clone(&fan_boost);
                 let turbo_sub_worker = Arc::clone(&turbo_sub_mode);
@@ -578,6 +696,7 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                 let tuning_for_worker = Arc::clone(&custom_tuning);
                 let ds_for_worker = Arc::clone(&driver_status);
                 let pending_gpu_worker = Arc::clone(&pending_gpu_mode);
+                let dgpu_off_worker = Arc::clone(&dgpu_runtime_off);
                 let hotkey_conn_worker = Arc::clone(&hotkey_connected);
                 let cfg_for_worker = Arc::clone(&app_config_storage);
                 let profile_mgr_worker = Arc::clone(&profile_mgr);
@@ -589,6 +708,7 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                         stream,
                         cred,
                         clients_for_worker,
+                        mode_op_worker,
                         mode_for_worker,
                         fan_for_worker,
                         turbo_sub_worker,
@@ -601,6 +721,7 @@ pub fn run_daemon_server() -> Result<(), Box<dyn std::error::Error>> {
                         tuning_for_worker,
                         ds_for_worker,
                         pending_gpu_worker,
+                        dgpu_off_worker,
                         hotkey_conn_worker,
                         cfg_for_worker,
                         profile_mgr_worker,
@@ -630,6 +751,7 @@ fn handle_client(
     stream: UnixStream,
     cred: PeerCred,
     clients: Arc<Mutex<Vec<UnixStream>>>,
+    mode_op_lock: Arc<Mutex<()>>,
     current_mode: Arc<Mutex<PerformanceMode>>,
     fan_boost: Arc<Mutex<bool>>,
     turbo_sub_mode: Arc<Mutex<i32>>,
@@ -642,6 +764,7 @@ fn handle_client(
     custom_tuning: Arc<Mutex<CustomTuningConfig>>,
     driver_status: Arc<Mutex<DriverStatus>>,
     pending_gpu_mode: Arc<Mutex<Option<String>>>,
+    dgpu_runtime_off: Arc<AtomicBool>,
     hotkey_connected: Arc<AtomicBool>,
     app_config_storage: Arc<Mutex<crate::config::AppConfig>>,
     profile_mgr: Arc<ProfileManager>,
@@ -709,96 +832,53 @@ fn handle_client(
                     continue;
                 };
 
+                let _op_guard = mode_op_lock.lock().unwrap();
                 let old_mode = *current_mode.lock().unwrap();
-                let was_custom = *custom_mode_enabled.lock().unwrap();
-                let is_custom = new_mode == PerformanceMode::Custom;
-
                 crate::log_debug!("[面板指令] 切换性能模式 -> {}", new_mode.name());
-                let hw_res = if is_custom {
-                    let _ = tuning_mgr.set_silent_turbo(false);
-                    let tuning_cfg = custom_tuning.lock().unwrap().clone();
-                    match tuning_mgr.apply_tuning(&tuning_cfg) {
-                        Ok(_) => profile_mgr.apply_mode(PerformanceMode::Custom),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    if was_custom {
-                        let _ = tuning_mgr.enable_custom_mode(false);
-                    }
-                    if new_mode != PerformanceMode::Rage {
-                        let _ = tuning_mgr.set_silent_turbo(false);
-                    }
-                    profile_mgr.apply_mode(new_mode)
+                let refs = ModeRuntimeState {
+                    current_mode: &current_mode,
+                    fan_boost: &fan_boost,
+                    turbo_sub_mode: &turbo_sub_mode,
+                    custom_mode_enabled: &custom_mode_enabled,
+                    custom_tuning: &custom_tuning,
+                    app_config_storage: &app_config_storage,
                 };
-
-                match hw_res {
-                    Ok(msg) => {
-                        *current_mode.lock().unwrap() = new_mode;
-                        *custom_mode_enabled.lock().unwrap() = is_custom;
-                        if new_mode != PerformanceMode::Rage {
-                            *turbo_sub_mode.lock().unwrap() = 1;
-                        }
-                        let was_boost = {
-                            let mut fb = fan_boost.lock().unwrap();
-                            let prev = *fb;
-                            *fb = false;
-                            prev
-                        };
-                        {
-                            let mut cfg = app_config_storage.lock().unwrap();
-                            cfg.performance_mode = new_mode.to_i32();
-                            cfg.fan_boost = false;
-                            if new_mode != PerformanceMode::Rage {
-                                cfg.turbo_sub_mode = 1;
-                            }
-                            cfg.mark_dirty();
-                        }
-                        broadcast_event(
-                            &clients,
-                            &IpcEvent::ModeChanged {
-                                success: true,
-                                mode: new_mode.to_i32(),
-                                mode_name: new_mode.name().to_string(),
-                                source: "桌面控制台面板".to_string(),
-                                result: msg,
-                            },
-                        );
-                        if was_boost {
-                            broadcast_event(
-                                &clients,
-                                &IpcEvent::FanBoostChanged {
-                                    success: true,
-                                    enabled: false,
-                                    message: "切换性能模式，暴风强冷已退出".into(),
-                                },
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        broadcast_event(
-                            &clients,
-                            &IpcEvent::ModeChanged {
-                                success: false,
-                                mode: old_mode.to_i32(),
-                                mode_name: old_mode.name().to_string(),
-                                source: "桌面控制台面板".to_string(),
-                                result: e,
-                            },
-                        );
-                    }
+                if let Err(e) = apply_mode_transition(
+                    &refs,
+                    &profile_mgr,
+                    &tuning_mgr,
+                    new_mode,
+                    None,
+                    &clients,
+                    "桌面控制台面板",
+                ) {
+                    broadcast_event(
+                        &clients,
+                        &IpcEvent::ModeChanged {
+                            success: false,
+                            mode: old_mode.to_i32(),
+                            mode_name: old_mode.name().to_string(),
+                            source: "桌面控制台面板".to_string(),
+                            result: e,
+                        },
+                    );
                 }
             }
             IpcCommand::SetFanBoost { enabled } => {
+                let _op_guard = mode_op_lock.lock().unwrap();
                 let cur_mode = *current_mode.lock().unwrap();
                 let old_boost = *fan_boost.lock().unwrap();
                 crate::log_debug!("\n🖥️【面板指令】切换风扇强冷 (暴风散热) -> {}", enabled);
-                match profile_mgr.set_fan_boost(enabled, cur_mode) {
+                let hw_res = profile_mgr.set_fan_boost(enabled, cur_mode).and_then(|msg| {
+                    if !enabled && cur_mode == PerformanceMode::Custom {
+                        let tuning_cfg = custom_tuning.lock().unwrap().clone();
+                        tuning_mgr.apply_tuning(&tuning_cfg)?;
+                        profile_mgr.apply_mode(PerformanceMode::Custom)?;
+                    }
+                    Ok(msg)
+                });
+                match hw_res {
                     Ok(msg) => {
-                        if !enabled && cur_mode == PerformanceMode::Custom {
-                            let tuning_cfg = custom_tuning.lock().unwrap().clone();
-                            let _ = tuning_mgr.apply_tuning(&tuning_cfg);
-                            let _ = profile_mgr.apply_mode(PerformanceMode::Custom);
-                        }
                         *fan_boost.lock().unwrap() = enabled;
                         {
                             let mut cfg = app_config_storage.lock().unwrap();
@@ -815,11 +895,18 @@ fn handle_client(
                         );
                     }
                     Err(e) => {
+                        let actual_boost = profile_mgr.get_fan_boost_status().unwrap_or(old_boost);
+                        *fan_boost.lock().unwrap() = actual_boost;
+                        if actual_boost != old_boost {
+                            let mut cfg = app_config_storage.lock().unwrap();
+                            cfg.fan_boost = actual_boost;
+                            cfg.mark_dirty();
+                        }
                         broadcast_event(
                             &clients,
                             &IpcEvent::FanBoostChanged {
                                 success: false,
-                                enabled: old_boost,
+                                enabled: actual_boost,
                                 message: e,
                             },
                         );
@@ -827,78 +914,40 @@ fn handle_client(
                 }
             }
             IpcCommand::SetCustomMode { enabled } => {
+                let _op_guard = mode_op_lock.lock().unwrap();
                 let old_mode = *current_mode.lock().unwrap();
                 let target = if enabled { PerformanceMode::Custom } else { PerformanceMode::Balanced };
-                let hw_res = if enabled {
-                    let _ = tuning_mgr.set_silent_turbo(false);
-                    let tuning_cfg = custom_tuning.lock().unwrap().clone();
-                    match tuning_mgr.apply_tuning(&tuning_cfg) {
-                        Ok(_) => profile_mgr.apply_mode(PerformanceMode::Custom),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    let _ = tuning_mgr.enable_custom_mode(false);
-                    profile_mgr.apply_mode(PerformanceMode::Balanced)
+                let refs = ModeRuntimeState {
+                    current_mode: &current_mode,
+                    fan_boost: &fan_boost,
+                    turbo_sub_mode: &turbo_sub_mode,
+                    custom_mode_enabled: &custom_mode_enabled,
+                    custom_tuning: &custom_tuning,
+                    app_config_storage: &app_config_storage,
                 };
-
-                match hw_res {
-                    Ok(msg) => {
-                        *current_mode.lock().unwrap() = target;
-                        *custom_mode_enabled.lock().unwrap() = enabled;
-                        if enabled {
-                            *turbo_sub_mode.lock().unwrap() = 1;
-                        }
-                        let was_boost = {
-                            let mut fb = fan_boost.lock().unwrap();
-                            let prev = *fb;
-                            *fb = false;
-                            prev
-                        };
-                        {
-                            let mut cfg = app_config_storage.lock().unwrap();
-                            cfg.performance_mode = target.to_i32();
-                            cfg.fan_boost = false;
-                            if enabled {
-                                cfg.turbo_sub_mode = 1;
-                            }
-                            cfg.mark_dirty();
-                        }
-                        broadcast_event(
-                            &clients,
-                            &IpcEvent::ModeChanged {
-                                success: true,
-                                mode: target.to_i32(),
-                                mode_name: target.name().to_string(),
-                                source: "桌面控制台面板".to_string(),
-                                result: msg,
-                            },
-                        );
-                        if was_boost {
-                            broadcast_event(
-                                &clients,
-                                &IpcEvent::FanBoostChanged {
-                                    success: true,
-                                    enabled: false,
-                                    message: "切换性能模式，暴风强冷已退出".into(),
-                                },
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        broadcast_event(
-                            &clients,
-                            &IpcEvent::ModeChanged {
-                                success: false,
-                                mode: old_mode.to_i32(),
-                                mode_name: old_mode.name().to_string(),
-                                source: "桌面控制台面板".to_string(),
-                                result: e,
-                            },
-                        );
-                    }
+                if let Err(e) = apply_mode_transition(
+                    &refs,
+                    &profile_mgr,
+                    &tuning_mgr,
+                    target,
+                    None,
+                    &clients,
+                    "桌面控制台面板",
+                ) {
+                    broadcast_event(
+                        &clients,
+                        &IpcEvent::ModeChanged {
+                            success: false,
+                            mode: old_mode.to_i32(),
+                            mode_name: old_mode.name().to_string(),
+                            source: "桌面控制台面板".to_string(),
+                            result: e,
+                        },
+                    );
                 }
             }
             IpcCommand::SetSilentTurbo { enabled } => {
+                let _op_guard = mode_op_lock.lock().unwrap();
                 let old_sub = *turbo_sub_mode.lock().unwrap();
                 let sub_mode = if enabled { 0 } else { 1 };
                 crate::log_debug!("\n🖥️【面板指令】设置静音狂暴模式 -> {}", enabled);
@@ -945,6 +994,7 @@ fn handle_client(
                     );
                     continue;
                 }
+                let _op_guard = mode_op_lock.lock().unwrap();
                 let old_sub = *turbo_sub_mode.lock().unwrap();
                 let is_silent = sub_mode == 0;
                 crate::log_debug!(
@@ -1291,68 +1341,36 @@ fn handle_client(
                     );
                     continue;
                 }
+                let _op_guard = mode_op_lock.lock().unwrap();
                 crate::log_debug!(
                     "[面板指令] 应用自定义参数: PL1={}W, PL2={}W, PL4={}W, Boost={}W",
                     config.cpu_pl1, config.cpu_pl2, config.cpu_pl4, config.gpu_dynamic_boost
                 );
-                let _ = tuning_mgr.set_silent_turbo(false);
-                match tuning_mgr.apply_tuning(&config) {
-                    Ok(msg) => {
-                        if let Err(e) = profile_mgr.apply_mode(PerformanceMode::Custom) {
-                            broadcast_event(
-                                &clients,
-                                &IpcEvent::TuningResult {
-                                    success: false,
-                                    message: e,
-                                },
-                            );
-                            continue;
-                        }
-                        *custom_tuning.lock().unwrap() = config.clone();
-                        *current_mode.lock().unwrap() = PerformanceMode::Custom;
-                        *custom_mode_enabled.lock().unwrap() = true;
-                        *turbo_sub_mode.lock().unwrap() = 1;
-                        let was_boost = {
-                            let mut fb = fan_boost.lock().unwrap();
-                            let prev = *fb;
-                            *fb = false;
-                            prev
-                        };
-                        {
-                            let mut cfg = app_config_storage.lock().unwrap();
-                            cfg.performance_mode = PerformanceMode::Custom.to_i32();
-                            cfg.fan_boost = false;
-                            cfg.turbo_sub_mode = 1;
-                            cfg.custom_tuning = config;
-                            cfg.mark_dirty();
-                        }
-                        broadcast_event(
-                            &clients,
-                            &IpcEvent::ModeChanged {
-                                success: true,
-                                mode: PerformanceMode::Custom.to_i32(),
-                                mode_name: PerformanceMode::Custom.name().to_string(),
-                                source: "自定义模式".to_string(),
-                                result: "已应用自定义性能参数".to_string(),
-                            },
-                        );
+                let refs = ModeRuntimeState {
+                    current_mode: &current_mode,
+                    fan_boost: &fan_boost,
+                    turbo_sub_mode: &turbo_sub_mode,
+                    custom_mode_enabled: &custom_mode_enabled,
+                    custom_tuning: &custom_tuning,
+                    app_config_storage: &app_config_storage,
+                };
+                match apply_mode_transition(
+                    &refs,
+                    &profile_mgr,
+                    &tuning_mgr,
+                    PerformanceMode::Custom,
+                    Some(config),
+                    &clients,
+                    "自定义模式",
+                ) {
+                    Ok((_, tuning_msg)) => {
                         broadcast_event(
                             &clients,
                             &IpcEvent::TuningResult {
                                 success: true,
-                                message: msg,
+                                message: tuning_msg,
                             },
                         );
-                        if was_boost {
-                            broadcast_event(
-                                &clients,
-                                &IpcEvent::FanBoostChanged {
-                                    success: true,
-                                    enabled: false,
-                                    message: "切换性能模式，暴风强冷已退出".into(),
-                                },
-                            );
-                        }
                     }
                     Err(e) => {
                         broadcast_event(
@@ -1478,7 +1496,7 @@ fn handle_client(
                     GpuOutputMode::Hybrid
                 };
                 crate::log_debug!("\n🖥️【显卡切换】收到请求切换为 -> {}", target.name());
-                let actual = GpuModeManager::detect_current_mode();
+                let (actual, cur_gpu_name, cur_gpu_code) = current_gpu_display(&dgpu_runtime_off);
                 match GpuModeManager::switch_mode(target) {
                     Ok(m) => {
                         let pending_str = if target == actual {
@@ -1491,8 +1509,8 @@ fn handle_client(
                             &clients,
                             &IpcEvent::GpuModeResult {
                                 success: true,
-                                current_mode: actual.name().to_string(),
-                                gpu_mode_code: actual.code().to_string(),
+                                current_mode: cur_gpu_name,
+                                gpu_mode_code: cur_gpu_code,
                                 pending_gpu_mode: pending_str,
                                 message: m,
                             },
@@ -1504,8 +1522,8 @@ fn handle_client(
                             &clients,
                             &IpcEvent::GpuModeResult {
                                 success: false,
-                                current_mode: actual.name().to_string(),
-                                gpu_mode_code: actual.code().to_string(),
+                                current_mode: cur_gpu_name,
+                                gpu_mode_code: cur_gpu_code,
                                 pending_gpu_mode: pending,
                                 message: e,
                             },
@@ -1515,10 +1533,10 @@ fn handle_client(
             }
             IpcCommand::SetDgpuRuntimePower { power_on } => {
                 crate::log_debug!("\n🖥️【显卡电源】切换独显运行时 ACPI 供电 -> 供电开启: {}", power_on);
-                let actual = GpuModeManager::detect_current_mode();
                 let pending = pending_gpu_mode.lock().unwrap().clone();
                 match GpuModeManager::set_dgpu_runtime_power(power_on) {
                     Ok(m) => {
+                        dgpu_runtime_off.store(!power_on, Ordering::SeqCst);
                         let (cur_str, code_str) = if power_on {
                             ("混合输出 (独显就绪)".to_string(), "hybrid".to_string())
                         } else {
@@ -1536,12 +1554,13 @@ fn handle_client(
                         );
                     }
                     Err(e) => {
+                        let (_, cur_gpu_name, cur_gpu_code) = current_gpu_display(&dgpu_runtime_off);
                         broadcast_event(
                             &clients,
                             &IpcEvent::GpuModeResult {
                                 success: false,
-                                current_mode: actual.name().to_string(),
-                                gpu_mode_code: actual.code().to_string(),
+                                current_mode: cur_gpu_name,
+                                gpu_mode_code: cur_gpu_code,
                                 pending_gpu_mode: pending,
                                 message: e,
                             },
@@ -1568,10 +1587,12 @@ fn handle_client(
                 if success && !hotkey_connected.load(Ordering::SeqCst) {
                     let st = start_hotkey_listener(
                         Arc::clone(&clients),
+                        Arc::clone(&mode_op_lock),
                         Arc::clone(&current_mode),
                         Arc::clone(&fan_boost),
                         Arc::clone(&turbo_sub_mode),
                         Arc::clone(&custom_mode_enabled),
+                        Arc::clone(&custom_tuning),
                         Arc::clone(&app_config_storage),
                         Arc::clone(&profile_mgr),
                         Arc::clone(&tuning_mgr),
@@ -1737,7 +1758,7 @@ fn handle_client(
                     fresh
                 };
                 let is_custom_on = *custom_mode_enabled.lock().unwrap();
-                let cur_gpu = GpuModeManager::detect_current_mode();
+                let (_, cur_gpu_name, cur_gpu_code) = current_gpu_display(&dgpu_runtime_off);
                 let pending_gpu = pending_gpu_mode.lock().unwrap().clone();
 
                 let status = IpcEvent::FullStatus {
@@ -1757,8 +1778,8 @@ fn handle_client(
                     battery_limit_mode: bat_m.to_i32(),
                     battery_info: BatteryManager::get_battery_info(bat_m),
                     tuning: tuning_val,
-                    gpu_mode: cur_gpu.name().to_string(),
-                    gpu_mode_code: cur_gpu.code().to_string(),
+                    gpu_mode: cur_gpu_name,
+                    gpu_mode_code: cur_gpu_code,
                     pending_gpu_mode: pending_gpu,
                     driver_status: ds_val,
                     acpi_patch_status: AcpiPatchManager::check_status(),
@@ -1791,19 +1812,46 @@ pub fn restore_hardware_independent_mode() {
     let tuning_mgr = TuningManager::new();
     let profile_mgr = ProfileManager::new();
 
-    let _ = tuning_mgr.set_silent_turbo(false);
-    let _ = tuning_mgr.enable_custom_mode(false);
-    let _ = profile_mgr.set_fan_boost(false, PerformanceMode::Balanced);
-    let _ = LaptopSwitches::force_unlock_win_key();
-    let _ = LaptopSwitches::set_touchpad_disabled(false);
-    let _ = LaptopSwitches::set_fn_lock(false);
+    log_restore_step("silent_turbo", tuning_mgr.set_silent_turbo(false));
+    log_restore_step("custom_mode", tuning_mgr.enable_custom_mode(false));
+    log_restore_step(
+        "fan_boost",
+        profile_mgr.set_fan_boost(false, PerformanceMode::Balanced).map(|_| ()),
+    );
+    log_restore_step("win_lock", LaptopSwitches::force_unlock_win_key());
+    log_restore_step("touchpad", LaptopSwitches::set_touchpad_disabled(false));
+    log_restore_step("fn_lock", LaptopSwitches::set_fn_lock(false));
     TuningManager::reset_gpu_offsets();
     if GpuModeManager::detect_current_mode() == GpuOutputMode::Hybrid {
-        let _ = GpuModeManager::set_dgpu_runtime_power(true);
+        log_restore_step(
+            "dgpu_runtime_power",
+            GpuModeManager::set_dgpu_runtime_power(true).map(|_| ()),
+        );
     }
 
     use crate::ec::{EcInterface, registers};
     let ec = EcInterface::new();
-    let _ = ec.write(registers::ADDR_AP_OEM, registers::FLAG_AP_OEM_OFFLINE);
+    log_restore_step("ap_oem_offline", ec.write(registers::ADDR_AP_OEM, registers::FLAG_AP_OEM_OFFLINE));
     crate::log_debug!("[Daemon] 硬件独立模式还原完毕 (0x0741=0x00)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_custom_tuning;
+    use crate::tuning::CustomTuningConfig;
+
+    #[test]
+    fn custom_tuning_power_order_is_validated() {
+        let mut cfg = CustomTuningConfig::default();
+        assert!(validate_custom_tuning(&cfg).is_ok());
+
+        cfg.cpu_pl1 = 120;
+        cfg.cpu_pl2 = 100;
+        assert!(validate_custom_tuning(&cfg).is_err());
+
+        cfg.cpu_pl1 = 80;
+        cfg.cpu_pl2 = 140;
+        cfg.cpu_pl4 = 130;
+        assert!(validate_custom_tuning(&cfg).is_err());
+    }
 }

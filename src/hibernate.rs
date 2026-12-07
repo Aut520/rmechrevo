@@ -179,6 +179,7 @@ impl HibernateManager {
     fn detect_swap_device() -> (String, f64, bool) {
         let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
         let mut target_device = String::new();
+        let mut target_size_kb = -1.0_f64;
         let mut target_size_gb = 0.0;
         let mut zram_priority = -999;
         let mut swap_priority = -999;
@@ -191,9 +192,10 @@ impl HibernateManager {
                 let prio: i32 = cols[4].parse().unwrap_or(-999);
 
                 if dev.starts_with("/dev/zram") {
-                    zram_priority = prio;
-                } else if dev.starts_with("/dev/") || dev.starts_with('/') {
+                    zram_priority = zram_priority.max(prio);
+                } else if dev.starts_with('/') && size_kb > target_size_kb {
                     target_device = dev.to_string();
+                    target_size_kb = size_kb;
                     target_size_gb = (size_kb / (1024.0 * 1024.0) * 10.0).round() / 10.0;
                     swap_priority = prio;
                 }
@@ -290,10 +292,32 @@ impl HibernateManager {
     }
 
     fn get_device_major_minor(device: &str) -> String {
-        let dev_name = device.trim_start_matches("/dev/");
+        if device.is_empty() {
+            return String::new();
+        }
+        let raw_block = if device.starts_with("/dev/") {
+            device.to_string()
+        } else if let Ok(out) = Command::new("findmnt").args(["-no", "SOURCE", "-T", device]).output() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            String::new()
+        };
+        let block_dev = raw_block.split('[').next().unwrap_or("").trim().to_string();
+        if block_dev.is_empty() {
+            return String::new();
+        }
+        let dev_name = block_dev.trim_start_matches("/dev/");
         let sys_dev_path = format!("/sys/class/block/{}/dev", dev_name);
         if let Ok(content) = fs::read_to_string(sys_dev_path) {
             return content.trim().to_string();
+        }
+        if let Ok(out) = Command::new("lsblk").args(["-ndo", "MAJ:MIN", &block_dev]).output() {
+            if out.status.success() {
+                let mm = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !mm.is_empty() {
+                    return mm;
+                }
+            }
         }
         String::new()
     }
@@ -472,8 +496,12 @@ impl HibernateManager {
         }
 
         let is_swapfile = !swap_device.starts_with("/dev/");
-        let resume_params = if is_swapfile {
-            let offset = Self::detect_swapfile_offset(&swap_device)?;
+        let swapfile_offset = if is_swapfile {
+            Some(Self::detect_swapfile_offset(&swap_device)?)
+        } else {
+            None
+        };
+        let resume_params = if let Some(offset) = swapfile_offset {
             format!("resume=UUID={} resume_offset={}", swap_uuid, offset)
         } else {
             format!("resume=UUID={}", swap_uuid)
@@ -508,8 +536,13 @@ impl HibernateManager {
 
         let initramfs_conf_d = Path::new("/etc/initramfs-tools/conf.d");
         let _ = fs::create_dir_all(initramfs_conf_d);
-        let initramfs_content = format!("RESUME=UUID={}\n", swap_uuid);
-        let _ = fs::write(Self::INITRAMFS_RESUME_CONF, initramfs_content);
+        let initramfs_content = if let Some(offset) = swapfile_offset {
+            format!("RESUME=UUID={}\nRESUME_OFFSET={}\n", swap_uuid, offset)
+        } else {
+            format!("RESUME=UUID={}\n", swap_uuid)
+        };
+        fs::write(Self::INITRAMFS_RESUME_CONF, initramfs_content)
+            .map_err(|e| format!("写入 initramfs resume 配置失败: {}", e))?;
 
         let nvidia_conf_content = "\
 # NVIDIA 独显休眠显存落盘保护配置 (杜绝断电导致显存丢失与内屏不亮)
@@ -532,8 +565,18 @@ options nvidia NVreg_TemporaryFilePath=/var/tmp
 
         let major_minor = Self::get_device_major_minor(&swap_device);
         if !major_minor.is_empty() {
-            let _ = fs::write("/sys/power/resume", &major_minor);
-            println!("[休眠修复] 已将当前内核休眠恢复设备设为: {}", major_minor);
+            if let Some(offset) = swapfile_offset {
+                if Path::new("/sys/power/resume_offset").exists() {
+                    if let Err(e) = fs::write("/sys/power/resume_offset", offset.to_string()) {
+                        crate::log_error!("[休眠修复] 写入 /sys/power/resume_offset 失败: {}", e);
+                    }
+                }
+            }
+            if let Err(e) = fs::write("/sys/power/resume", &major_minor) {
+                crate::log_error!("[休眠修复] 写入 /sys/power/resume 失败: {}", e);
+            } else {
+                println!("[休眠修复] 已将当前内核休眠恢复设备设为: {}", major_minor);
+            }
         }
 
         println!("[休眠修复] 正在更新 GRUB 引导菜单...");

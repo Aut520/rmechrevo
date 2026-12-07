@@ -18,6 +18,12 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 
+fn send_ipc_command(sender: &SyncSender<IpcCommand>, cmd: IpcCommand, source: &str) {
+    if let Err(e) = sender.try_send(cmd) {
+        crate::log_error!("[IPC 发送失败] 来源={}: {}", source, e);
+    }
+}
+
 const RGB_PRESETS: &[(u8, u8, u8)] = &[
     (255, 255, 255),
     (255, 0, 0),
@@ -462,24 +468,24 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(window) = app.get_webview_window("main") {
                                 let _ = window.show();
                                 let _ = window.set_focus();
-                                let _ = tx_tray.try_send(IpcCommand::GetStatus);
+                                send_ipc_command(&tx_tray, IpcCommand::GetStatus, "tray:show");
                             }
                         }
                         "rage" => {
-                            let _ = tx_tray.try_send(IpcCommand::SetMode { mode: 0 });
+                            send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 0 }, "tray:rage");
                         }
                         "bal" => {
-                            let _ = tx_tray.try_send(IpcCommand::SetMode { mode: 1 });
+                            send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 1 }, "tray:bal");
                         }
                         "off" => {
-                            let _ = tx_tray.try_send(IpcCommand::SetMode { mode: 2 });
+                            send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 2 }, "tray:off");
                         }
                         "custom" => {
-                            let _ = tx_tray.try_send(IpcCommand::SetMode { mode: 3 });
+                            send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 3 }, "tray:custom");
                         }
                         "fan" => {
                             let cur = fan_boost_tray.load(Ordering::SeqCst);
-                            let _ = tx_tray.try_send(IpcCommand::SetFanBoost { enabled: !cur });
+                            send_ipc_command(&tx_tray, IpcCommand::SetFanBoost { enabled: !cur }, "tray:fan");
                         }
                         "quit_ui" => {
                             app.exit(0);
@@ -502,7 +508,7 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.show();
                             let _ = window.set_focus();
-                            let _ = tx_tray_click.try_send(IpcCommand::GetStatus);
+                            send_ipc_command(&tx_tray_click, IpcCommand::GetStatus, "tray:click");
                         }
                     }
                 })
@@ -521,7 +527,7 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(stream) => {
                             crate::log_debug!("[Tauri IPC] 成功建立与硬件守护服务的长连接: {}", IPC_SOCKET_PATH);
                             is_connected_for_thread.store(true, Ordering::SeqCst);
-                            let _ = cmd_tx_for_reconnect.try_send(IpcCommand::GetStatus);
+                            send_ipc_command(&cmd_tx_for_reconnect, IpcCommand::GetStatus, "ipc:reconnect");
                             let _ = app_handle_for_ipc.emit("connection-status", serde_json::json!({
                                 "connected": true,
                                 "message": "硬件守护直通服务已连接"
@@ -596,7 +602,7 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
                                                     if *enabled {
                                                         tray_handles_for_ipc.sync_mode(&app_h, Some(3));
                                                     } else {
-                                                        let _ = cmd_tx_for_reconnect.try_send(IpcCommand::GetStatus);
+                                                        send_ipc_command(&cmd_tx_for_reconnect, IpcCommand::GetStatus, "ipc:custom_exit");
                                                     }
                                                 }
                                                 IpcEvent::FanBoostChanged {

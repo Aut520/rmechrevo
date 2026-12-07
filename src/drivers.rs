@@ -266,9 +266,22 @@ impl DriverManager {
             }
         }
 
-        if status.acpi_call_loaded {
+        if status.acpi_call_loaded && status.uniwill_loaded && status.hotkey_ready {
             status.ready = true;
-            status.message = "所有核心通信驱动均已就绪，EC 硬件直通与底层寄存器已解锁".into();
+            status.message = "所有核心通信驱动均已就绪，EC 硬件直通、平台开关与物理热键已解锁".into();
+        } else if status.acpi_call_loaded {
+            status.ready = true;
+            let mut missing = Vec::new();
+            if !status.uniwill_loaded {
+                missing.push("uniwill_laptop");
+            }
+            if !status.hotkey_ready {
+                missing.push("物理热键输入设备");
+            }
+            status.message = format!(
+                "acpi_call 核心通信已就绪；但未检测到 {}，部分平台开关或热键事件可能受限",
+                missing.join("、")
+            );
         } else if status.acpi_call_installed {
             status.ready = false;
             status.message = "已安装 acpi_call 驱动，但内核模块未加载，请点击「安装/加载驱动」".into();
