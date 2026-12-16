@@ -6,6 +6,7 @@ pub mod acpi_patches;
 pub mod battery;
 pub mod daemon_service;
 pub mod drivers;
+mod desktop;
 pub mod ec;
 pub mod gpu_mode;
 pub mod gui_app;

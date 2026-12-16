@@ -24,6 +24,8 @@ export interface CustomTuningConfig {
   gpu_dynamic_boost: number
   fan_left_duty: number
   fan_right_duty: number
+  fan_left_curve?: number[]
+  fan_right_curve?: number[]
 }
 
 export interface BatteryInfo {
@@ -75,6 +77,7 @@ export interface AcpiPatchStatus {
   ssdt_d3cold_applied: boolean
   ssdt_d3cold_needed: boolean
   active_in_kernel: boolean
+  hook_missing?: boolean
   message: string
 }
 
@@ -112,7 +115,7 @@ export interface SystemInfo {
 
 export interface NoticeInfo {
   message: string
-  error: boolean
+  level: 'success' | 'error' | 'warning'
 }
 
 export interface ConfirmationInfo {
@@ -122,10 +125,18 @@ export interface ConfirmationInfo {
   payload: Record<string, any>
 }
 
-export interface HistoryItem {
+export interface HistoryItem extends NoticeInfo {
   time: string
-  message: string
-  success: boolean
+}
+
+export interface Sample extends Telemetry {
+  time: number
+}
+
+export interface Automation {
+  plugged: number
+  unplugged: number
+  programs: { name: string; mode: number }[]
 }
 
 export interface RgbState {

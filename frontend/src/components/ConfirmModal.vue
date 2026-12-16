@@ -1,29 +1,23 @@
 <!-- Author: Aut520 <aut@autkc.com> | https://github.com/Aut520/rmechrevo | GPL-3.0 -->
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import ModalFrame from './ModalFrame.vue'
 import { AlertTriangle } from 'lucide-vue-next'
 import type { ConfirmationInfo } from '../types'
 
 defineProps<{
-  confirmation: ConfirmationInfo | null
+  confirmation: ConfirmationInfo
 }>()
 
-const emit = defineEmits<{
+defineEmits<{
   (e: 'cancel'): void
   (e: 'confirm'): void
 }>()
 
-function onKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Escape') emit('cancel')
-}
-
-onMounted(() => window.addEventListener('keydown', onKeyDown))
-onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 </script>
 
 <template>
-  <div v-if="confirmation" class="modal-overlay" @click.self="$emit('cancel')">
-    <div class="confirm-dialog" role="dialog" aria-modal="true">
+  <ModalFrame :label="confirmation.title" @close="$emit('cancel')">
+    <div class="confirm-dialog">
       <div class="dialog-head">
         <div class="dialog-icon">
           <AlertTriangle :size="20" />
@@ -33,26 +27,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
       <p class="dialog-detail">{{ confirmation.detail }}</p>
       <div class="dialog-actions">
         <button class="btn btn-secondary" @click="$emit('cancel')">取消</button>
-        <button class="btn btn-primary" @click="$emit('confirm')">确定执行</button>
+        <button class="btn" :class="confirmation.action.startsWith('Rollback') || confirmation.payload.power_on === false ? 'btn-danger' : 'btn-primary'" @click="$emit('confirm')">确定执行</button>
       </div>
     </div>
-  </div>
+  </ModalFrame>
 </template>
 
 <style scoped>
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 250;
-  background: rgba(0, 0, 0, 0.36);
-  backdrop-filter: blur(5px);
-  -webkit-backdrop-filter: blur(5px);
-  display: grid;
-  place-items: center;
-  padding: 20px;
-  animation: fade-in 0.16s ease;
-}
-
 .confirm-dialog {
   width: 100%;
   max-width: 440px;

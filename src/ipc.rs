@@ -103,6 +103,8 @@ pub enum IpcEvent {
     TuningResult {
         #[serde(default = "default_true")]
         success: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<CustomTuningConfig>,
         message: String,
     },
     SwitchChanged {

@@ -31,7 +31,10 @@ command -v zstd >/dev/null 2>&1 || {
     exit 1
 }
 
-rm -rf "$PKG_DIR"
+if [ -e "$PKG_DIR" ] || [ -e "$OUTPUT_PKG" ]; then
+    echo "构建目录或安装包已存在，请指定新的 PKGREL" >&2
+    exit 1
+fi
 mkdir -p \
     "$DIST_DIR" \
     "$PKG_DIR/usr/bin" \

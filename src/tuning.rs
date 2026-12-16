@@ -16,6 +16,10 @@ pub struct CustomTuningConfig {
     pub gpu_dynamic_boost: u8,
     pub fan_left_duty: u8,
     pub fan_right_duty: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_left_curve: Option<[u8; 10]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_right_curve: Option<[u8; 10]>,
 }
 
 impl Default for CustomTuningConfig {
@@ -29,7 +33,34 @@ impl Default for CustomTuningConfig {
             gpu_dynamic_boost: 25,
             fan_left_duty: 80,
             fan_right_duty: 80,
+            fan_left_curve: None,
+            fan_right_curve: None,
         }
+    }
+}
+
+// 曲线沿用 EC 的 0.5% 单位，末阶与面板上限一致。
+fn fan_steps(duty: u8, curve: Option<[u8; 10]>) -> Result<[u8; 10], String> {
+    if !(20..=100).contains(&duty) {
+        return Err("风扇上限应为 20% 到 100%".into());
+    }
+    let maximum = duty * 2;
+    if let Some(steps) = curve {
+        if steps[0] < 30 || steps[9] != maximum || steps.windows(2).any(|pair| pair[0] > pair[1]) {
+            return Err("风扇曲线应从至少 15% 逐级递增，末阶等于风扇上限".into());
+        }
+        return Ok(steps);
+    }
+    let factors = [30u16, 35, 40, 50, 55, 60, 70, 80, 90, 100];
+    Ok(factors.map(|factor| (((maximum as u16 * factor + 50) / 100) as u8).max(30)))
+}
+
+impl CustomTuningConfig {
+    pub fn fan_tables(&self) -> Result<[[u8; 10]; 2], String> {
+        Ok([
+            fan_steps(self.fan_left_duty, self.fan_left_curve)?,
+            fan_steps(self.fan_right_duty, self.fan_right_curve)?,
+        ])
     }
 }
 
@@ -47,6 +78,7 @@ impl TuningManager {
     }
 
     pub fn apply_tuning(&self, config: &CustomTuningConfig) -> Result<String, String> {
+        let [left, right] = config.fan_tables()?;
         if !(35..=140).contains(&config.cpu_pl1) {
             return Err(format!("cpu_pl1 越界: {} (允许范围 35..=140)", config.cpu_pl1));
         }
@@ -100,14 +132,18 @@ impl TuningManager {
             Ok(())
         })?;
 
-        self.apply_ramfan_curves(config.fan_left_duty, config.fan_right_duty)?;
+        self.write_fan_tables(&left, &right)?;
 
-        if std::path::Path::new(Self::SYSFS_CTGP_OFFSET).exists() {
+        let boost_available = std::path::Path::new(Self::SYSFS_CTGP_OFFSET).exists();
+        if boost_available {
             fs::write(Self::SYSFS_CTGP_OFFSET, format!("{}\n", config.gpu_dynamic_boost))
                 .map_err(|e| format!("写入 ctgp_offset 失败: {}", e))?;
         }
 
-        let gpu_res = Self::apply_gpu_offsets(config.gpu_core_offset, config.gpu_mem_offset);
+        let mut gpu_res = Self::apply_gpu_offsets(config.gpu_core_offset, config.gpu_mem_offset);
+        if !boost_available {
+            gpu_res.push_str("，Dynamic Boost 接口不可用，设置仅保存");
+        }
 
         let msg = format!(
             "自定义调优参数已生效: CPU SPL={}W/sPPT={}W/fPPT={}W, 左风扇=0x{:02X}, 右风扇=0x{:02X}, Boost=+{}W, GPU核心偏移={:+?}MHz, 显存偏移={:+?}MHz{}",
@@ -120,16 +156,15 @@ impl TuningManager {
     }
 
     pub fn apply_ramfan_curves(&self, left_duty_pct: u8, right_duty_pct: u8) -> Result<(), String> {
-        let l_max = ((left_duty_pct.clamp(20, 100) as u32 * 200) / 100) as u8;
-        let r_max = ((right_duty_pct.clamp(20, 100) as u32 * 200) / 100) as u8;
+        let left = fan_steps(left_duty_pct.clamp(20, 100), None)?;
+        let right = fan_steps(right_duty_pct.clamp(20, 100), None)?;
+        self.write_fan_tables(&left, &right)
+    }
 
-        let factors: [f32; 10] = [0.30, 0.35, 0.40, 0.50, 0.55, 0.60, 0.70, 0.80, 0.90, 1.00];
-
+    fn write_fan_tables(&self, left: &[u8; 10], right: &[u8; 10]) -> Result<(), String> {
         self.ec.with_lock(|ec| -> Result<(), String> {
-            for (i, &f) in factors.iter().enumerate() {
+            for (i, (&l_step, &r_step)) in left.iter().zip(right).enumerate() {
                 let offset = i as u16;
-                let l_step = ((l_max as f32 * f).round() as u8).clamp(0x1E, 0xC8);
-                let r_step = ((r_max as f32 * f).round() as u8).clamp(0x1E, 0xC8);
                 ec.write(ADDR_TABLE_F1_DUTY0 + offset, l_step)?;
                 ec.write(ADDR_TABLE_F2_DUTY0 + offset, r_step)?;
             }
@@ -143,7 +178,7 @@ impl TuningManager {
             if Self::reset_gpu_offsets() {
                 return "GPU 频率偏移已安全复位为 0".to_string();
             }
-            return "GPU 频率偏移已归零 (需运行在 X11/Coolbits 权限下)".to_string();
+            return "GPU 频率归零未确认 (需运行在 X11/Coolbits 权限下)".to_string();
         }
 
         let displays = ["", ":0", ":1", ":100"];
@@ -243,5 +278,30 @@ impl TuningManager {
 impl Default for TuningManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_configs_keep_the_automatic_fan_table() {
+        let encoded = serde_json::to_string(&CustomTuningConfig::default()).unwrap();
+        assert!(!encoded.contains("curve"));
+        let cfg: CustomTuningConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(cfg.fan_tables().unwrap()[0], [48, 56, 64, 80, 88, 96, 112, 128, 144, 160]);
+        assert_eq!(fan_steps(20, None).unwrap()[0], 30);
+    }
+
+    #[test]
+    fn manual_tables_must_be_ordered_and_match_the_limit() {
+        let mut curve = [30, 45, 50, 58, 80, 87, 90, 100, 120, 160];
+        assert_eq!(fan_steps(80, Some(curve)).unwrap(), curve);
+        assert!(fan_steps(65, Some(curve)).is_err());
+        curve[4] = 40;
+        assert!(fan_steps(80, Some(curve)).is_err());
+        curve[0] = 29;
+        assert!(fan_steps(80, Some(curve)).is_err());
     }
 }

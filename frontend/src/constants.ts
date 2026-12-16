@@ -15,10 +15,10 @@ import {
 import type { TabItem, ModeItem, ColorItem, BatteryModeItem, CustomTuningConfig } from './types'
 
 export const tabs: TabItem[] = [
-  { id: 'overview', name: '概览大厅', icon: LayoutGrid },
-  { id: 'keyboard', name: 'RGB 键盘', icon: Keyboard },
-  { id: 'power', name: '电池与显卡', icon: BatteryCharging },
-  { id: 'system', name: '系统与补丁', icon: ShieldCheck }
+  { id: 'overview', name: '设备概览', icon: LayoutGrid },
+  { id: 'keyboard', name: '键盘灯效', icon: Keyboard },
+  { id: 'power', name: '电源与显卡', icon: BatteryCharging },
+  { id: 'system', name: '系统管理', icon: ShieldCheck }
 ]
 
 export const modes: ModeItem[] = [
@@ -52,7 +52,7 @@ export const modes: ModeItem[] = [
     english: 'CUSTOM',
     icon: SlidersHorizontal,
     color: 'white',
-    desc: '机身白光 · 自由调节功耗与频率'
+    desc: '调节功耗、频率与散热'
   }
 ]
 

@@ -29,7 +29,10 @@ PKG_DIR="build/deb/${PKG_NAME}"
 DIST_DIR="dist"
 OUTPUT_DEB="${DIST_DIR}/${PKG_NAME}.deb"
 
-rm -rf "$PKG_DIR"
+if [ -e "$PKG_DIR" ] || [ -e "$OUTPUT_DEB" ]; then
+    echo "构建目录或安装包已存在，请指定新的 REVISION" >&2
+    exit 1
+fi
 mkdir -p \
     "$DIST_DIR" \
     "$PKG_DIR/DEBIAN" \

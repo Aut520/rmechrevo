@@ -1,117 +1,34 @@
 <!-- Author: Aut520 <aut@autkc.com> | https://github.com/Aut520/rmechrevo | GPL-3.0 -->
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Fan, LockKeyhole, MousePointer2 } from 'lucide-vue-next'
-
-const props = defineProps<{
-  fanBoost: boolean
-  winLock: boolean
-  touchpadDisabled: boolean
-  busy: boolean
-}>()
-
-const emit = defineEmits<{
-  (e: 'toggle-fan-boost'): void
-  (e: 'toggle-win-lock'): void
-  (e: 'toggle-touchpad'): void
-}>()
-
+import { Fan, LockKeyhole, MousePointer2, Keyboard, ToggleRight } from 'lucide-vue-next'
+const props = defineProps<{ fanBoost: boolean; winLock: boolean; touchpadDisabled: boolean; fnLock: boolean; busy: boolean }>()
+const emit = defineEmits<{ 'toggle-fan-boost': []; 'toggle-win-lock': []; 'toggle-touchpad': []; 'toggle-fn-lock': [] }>()
 const switches = computed(() => [
-  { id: 'fanBoost', icon: Fan, label: '暴风强冷', state: props.fanBoost, disabled: props.busy },
-  { id: 'winLock', icon: LockKeyhole, label: 'Win 键锁定', state: props.winLock, disabled: props.busy },
-  { id: 'touchpad', icon: MousePointer2, label: '禁用触控板', state: props.touchpadDisabled, disabled: props.busy }
+  { icon: Fan, label: '暴风强冷', state: props.fanBoost, toggle: () => emit('toggle-fan-boost') },
+  { icon: LockKeyhole, label: 'Win 键锁定', state: props.winLock, toggle: () => emit('toggle-win-lock') },
+  { icon: MousePointer2, label: '触控板', state: !props.touchpadDisabled, toggle: () => emit('toggle-touchpad') },
+  { icon: Keyboard, label: 'Fn 键翻转', state: props.fnLock, toggle: () => emit('toggle-fn-lock') }
 ])
-
-function handleToggle(id: string) {
-  if (id === 'fanBoost') emit('toggle-fan-boost')
-  else if (id === 'winLock') emit('toggle-win-lock')
-  else if (id === 'touchpad') emit('toggle-touchpad')
-}
 </script>
 
 <template>
   <section class="glass-card switches-panel">
-    <div class="card-head">
-      <strong>快捷开关</strong>
-    </div>
-
-    <div class="switch-list">
-      <div
-        v-for="item in switches"
-        :key="item.id"
-        class="switch-row"
-        :class="{ active: item.state }"
-      >
-        <div class="switch-icon" :class="{ active: item.state }">
-          <component
-            :is="item.icon"
-            :size="15"
-            :class="{ spinning: item.id === 'fanBoost' && item.state }"
-          />
-        </div>
-        <strong class="switch-label">{{ item.label }}</strong>
-        <button
-          role="switch"
-          :aria-checked="item.state ? 'true' : 'false'"
-          :aria-label="`${item.label}开关`"
-          class="ios-toggle"
-          :class="{ on: item.state }"
-          :disabled="item.disabled"
-          @click="handleToggle(item.id)"
-        >
-          <i />
-        </button>
-      </div>
-    </div>
+    <div class="card-head"><strong><ToggleRight :size="19" />快捷控制</strong></div>
+    <button v-for="item in switches" :key="item.label" role="switch" :aria-checked="item.state" :disabled="busy" class="switch-row" @click="item.toggle">
+      <component :is="item.icon" :size="17" :class="{ spinning: item.icon === Fan && item.state }" />
+      <span>{{ item.label }}</span><span class="ios-toggle" :class="{ on: item.state }"><i /></span>
+    </button>
   </section>
 </template>
 
 <style scoped>
-.switches-panel {
-  display: flex;
-  flex-direction: column;
-}
-
-.switch-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.switch-row {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 8px 12px;
-  border-radius: var(--radius-md);
-  background: var(--glass-sub-bg);
-  border: 1px solid var(--glass-divider);
-  transition: border-color 0.2s ease;
-}
-
-.switch-row.active {
-  border-color: var(--accent-border);
-}
-
-.switch-icon {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  background: var(--pill-bg);
-  color: var(--text-secondary);
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-
-.switch-icon.active {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.switch-label {
-  flex: 1;
-  font-size: 13px;
-  font-weight: 700;
-}
+.switches-panel { display: flex; flex-direction: column; }
+.card-head { margin-bottom: 6px; }
+.switch-row { display: flex; min-height: 43px; align-items: center; gap: 12px; padding: 8px 2px; font-size: 13px; }
+.switch-row + .switch-row { border-top: 1px solid var(--glass-divider); }
+.switch-row:hover:enabled { color: var(--accent); }
+.switch-row svg { color: var(--text-secondary); }
+.switch-row[aria-checked=true] svg { color: var(--accent); }
+.ios-toggle { margin-left: auto; }
 </style>

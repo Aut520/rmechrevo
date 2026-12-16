@@ -2,11 +2,11 @@
 // Repository: https://github.com/Aut520/rmechrevo
 // License: GPL-3.0
 
-import { reactive, watch } from 'vue'
+import { reactive, ref, watch } from 'vue'
 
 export type BgMode = 'api' | 'url' | 'local' | 'gradient'
-export type GlassTheme = 'dark' | 'light'
-export type AccentTheme = 'sakura' | 'cyan'
+export type GlassTheme = 'dark' | 'light' | 'system'
+export type AccentTheme = 'sakura' | 'cyan' | 'iris'
 export type FontTheme = 'wenkai' | 'sans'
 
 export interface AppearanceConfig {
@@ -22,6 +22,8 @@ export interface AppearanceConfig {
   blur: number
   cardOpacity: number
   overlayOpacity: number
+  adaptive: boolean
+  density: 'regular' | 'compact'
 }
 
 export const DEFAULT_API_URL = 'https://t.alcy.cc/moez'
@@ -45,13 +47,20 @@ const defaultConfig = (): AppearanceConfig => ({
   gradientEnd: '#0f172a',
   theme: 'dark',
   accent: 'sakura',
-  font: 'wenkai',
+  font: 'sans',
   blur: 10,
   cardOpacity: 34,
-  overlayOpacity: 16
+  overlayOpacity: 16,
+  adaptive: true,
+  density: 'regular'
 })
 
 const state = reactive<AppearanceConfig>(defaultConfig())
+const storageError = ref('')
+const wallpaperError = ref('')
+const systemLight = matchMedia('(prefers-color-scheme: light)')
+let brightness = .5
+let activeImage = ''
 let apiSeed = Date.now()
 let initialized = false
 
@@ -61,33 +70,79 @@ function buildApiImageUrl(base: string): string {
   return `${trimmed}${sep}_t=${apiSeed}`
 }
 
+function measure(image: HTMLImageElement) {
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 16
+  const context = canvas.getContext('2d')
+  if (!context) return .5
+  try {
+    context.drawImage(image, 0, 0, 16, 16)
+    const pixels = context.getImageData(0, 0, 16, 16).data
+    let total = 0
+    for (let i = 0; i < pixels.length; i += 4) total += pixels[i] * .213 + pixels[i + 1] * .715 + pixels[i + 2] * .072
+    return total / (256 * 255)
+  } catch { return .5 }
+}
+
+function updateOverlay() {
+  const root = document.documentElement
+  const light = root.dataset.theme === 'light'
+  const adjustment = state.adaptive && activeImage ? Math.max(0, (light ? 1 - brightness : brightness) - .4) * .42 : 0
+  root.style.setProperty('--bg-overlay-alpha', String(Math.min(.75, state.overlayOpacity / 100 + adjustment)))
+}
+
+function loadWallpaper(source: string) {
+  const root = document.documentElement
+  if (source === activeImage && source) return
+  activeImage = source
+  brightness = .5
+  wallpaperError.value = ''
+  root.style.setProperty('--bg-image', 'none')
+  if (!source) return
+  const img = new Image()
+  if (state.adaptive && /^https?:/i.test(source)) img.crossOrigin = 'anonymous'
+  img.onload = () => {
+    if (activeImage !== source) return
+    brightness = measure(img)
+    root.style.setProperty('--bg-image', 'url(' + JSON.stringify(source) + ')')
+    updateOverlay()
+  }
+  img.onerror = () => {
+    if (activeImage !== source) return
+    if (img.hasAttribute('crossorigin')) {
+      img.removeAttribute('crossorigin')
+      img.src = source
+      return
+    }
+    wallpaperError.value = '壁纸加载失败，已使用备用渐变'
+  }
+  img.src = source
+}
+
 export function applyAppearance() {
   const root = document.documentElement
-  root.dataset.theme = state.theme
+  root.dataset.theme = state.theme === 'system' ? (systemLight.matches ? 'light' : 'dark') : state.theme
+  root.dataset.density = state.density
   root.dataset.accent = state.accent
   root.dataset.font = state.font
 
-  let bgValue = `linear-gradient(135deg, ${state.gradientStart}, ${state.gradientEnd})`
-  if (state.bgMode === 'api') {
-    bgValue = `url("${buildApiImageUrl(state.apiUrl)}")`
-  } else if (state.bgMode === 'url' && state.customUrl.trim()) {
-    bgValue = `url("${state.customUrl.trim()}")`
-  } else if (state.bgMode === 'local' && state.localDataUrl) {
-    bgValue = `url("${state.localDataUrl}")`
-  }
-
-  root.style.setProperty('--bg-image', bgValue)
+  let source = ''
+  if (state.bgMode === 'api') source = buildApiImageUrl(state.apiUrl)
+  if (state.bgMode === 'url') source = state.customUrl.trim()
+  if (state.bgMode === 'local') source = state.localDataUrl
+  loadWallpaper(source)
   root.style.setProperty('--bg-fallback', `linear-gradient(135deg, ${state.gradientStart}, ${state.gradientEnd})`)
   root.style.setProperty('--glass-blur', `${state.blur}px`)
   root.style.setProperty('--glass-alpha', (state.cardOpacity / 100).toFixed(2))
-  root.style.setProperty('--bg-overlay-alpha', (state.overlayOpacity / 100).toFixed(2))
+  updateOverlay()
 }
 
 function saveAppearance() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
+    storageError.value = ''
   } catch {
-    // 本地图片超出配额时静默跳过持久化
+    storageError.value = '外观保存失败，图片可能过大。请选择更小的图片。'
   }
 }
 
@@ -97,12 +152,19 @@ export function initAppearance() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (raw) {
-      Object.assign(state, defaultConfig(), JSON.parse(raw))
+      const saved = JSON.parse(raw)
+      if (saved.blur === 16 && saved.cardOpacity === 50 && saved.overlayOpacity === 24) {
+        Object.assign(saved, { blur: 10, cardOpacity: 34, overlayOpacity: 16 })
+      }
+      Object.assign(state, defaultConfig(), saved)
     }
   } catch {
     Object.assign(state, defaultConfig())
   }
   applyAppearance()
+  systemLight.addEventListener('change', () => {
+    if (state.theme === 'system') applyAppearance()
+  })
   watch(state, () => {
     applyAppearance()
     saveAppearance()
@@ -137,7 +199,7 @@ function compressImageToDataUrl(file: File, maxWidth: number, quality: number): 
       const img = new Image()
       img.onerror = () => reject(new Error('图片格式不支持'))
       img.onload = () => {
-        const scale = img.width > maxWidth ? maxWidth / img.width : 1
+        const scale = Math.min(1, maxWidth / Math.max(img.width, img.height))
         const w = Math.round(img.width * scale)
         const h = Math.round(img.height * scale)
         const canvas = document.createElement('canvas')
@@ -161,6 +223,8 @@ export function useAppearance() {
   initAppearance()
   return {
     appearance: state,
+    storageError,
+    wallpaperError,
     refreshRandomWallpaper,
     resetAppearance,
     setLocalWallpaperFile

@@ -13,9 +13,12 @@ defineEmits<{
 
 <template>
   <header class="titlebar" data-tauri-drag-region @dblclick="$emit('window-action', 'toggle_maximize')">
-    <h1 class="page-title" data-tauri-drag-region>{{ title }}</h1>
+    <div class="title-inner" data-tauri-drag-region>
+      <h1 class="page-title" data-tauri-drag-region>{{ title }}</h1>
+      <div class="title-details" @dblclick.stop><slot /></div>
+    </div>
 
-    <div class="win-controls">
+    <div class="win-controls" @dblclick.stop>
       <button class="win-btn" title="最小化" @click.stop="$emit('window-action', 'minimize_window')">
         <Minus :size="14" />
       </button>
@@ -31,29 +34,20 @@ defineEmits<{
 
 <style scoped>
 .titlebar {
-  height: 46px;
-  flex-shrink: 0;
-  padding: 0 14px 0 22px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  z-index: 20;
+  position: relative;
+  flex: none;
+  padding: 0 var(--gutter);
+  background: var(--glass-bar-bg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(135%);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(135%);
+  border-bottom: 1px solid var(--glass-divider);
 }
-
-.page-title {
-  font-size: 15px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
-  color: var(--text-primary);
-}
-
-.win-controls {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
+.title-inner, .title-details, .win-controls { display: flex; align-items: center; }
+.title-inner { max-width: var(--content-width); height: var(--bar-height); margin: auto; justify-content: space-between; gap: 10px; }
+.page-title { font-size: 18px; font-weight: 700; flex-shrink: 0; }
+.title-details :slotted(button) { max-width: 24vw; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.title-details { min-width: 0; margin-right: 105px; gap: 16px; color: var(--text-secondary); font-size: 12px; }
+.win-controls { position: absolute; top: 50%; transform: translateY(-50%); right: 12px; gap: 3px; }
 .win-btn {
   width: 30px;
   height: 30px;

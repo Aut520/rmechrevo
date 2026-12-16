@@ -1,205 +1,114 @@
 <!-- Author: Aut520 <aut@autkc.com> | https://github.com/Aut520/rmechrevo | GPL-3.0 -->
 <script setup lang="ts">
-import { RefreshCw, Download, ShieldCheck, Undo2 } from 'lucide-vue-next'
+import { computed } from 'vue'
+import { RefreshCw, Copy, Download, ShieldCheck, Undo2, Laptop, CircuitBoard, Moon, Power } from 'lucide-vue-next'
 import type { DriverStatus, HibernateStatus, AcpiPatchStatus } from '../types'
-
-defineProps<{
-  driverStatus: DriverStatus
-  hibernateStatus: HibernateStatus
-  acpiPatchStatus: AcpiPatchStatus
-  busy: boolean
+import type { Action } from '../composables/useCommands'
+const props = defineProps<{ driverStatus: DriverStatus; hibernateStatus: HibernateStatus; acpiPatchStatus: AcpiPatchStatus; busy: boolean; pending: Action | null; synced: boolean }>()
+const emit = defineEmits<{
+  'refresh-status': []
+  'confirm-action': [title: string, detail: string, action: Action]
+  notice: [message: string, level: 'success' | 'error']
 }>()
-
-defineEmits<{
-  (e: 'refresh-status'): void
-  (e: 'confirm-action', title: string, detail: string, action: string, payload?: Record<string, any>): void
-}>()
+const specs = computed(() => {
+  const hw = props.driverStatus.hardware_info
+  return [ ['机型', hw.product_name], ['主板', hw.board_name], ['BIOS / EC', hw.bios_version + ' · ' + hw.ec_version],
+    ['内核', hw.kernel_version], ['处理器', hw.cpu_model], ['独立显卡', hw.gpu_model] ]
+})
+const problems = computed(() => {
+  const h = props.hibernateStatus
+  const checks = [
+    [h.kernel_resume_configured, '缺少 resume 参数'], [h.swap_uuid || h.swap_device, '未找到物理交换设备'],
+    [h.swap_sufficient, '交换空间不足'], [!h.zram_priority_conflict, 'zram 优先级冲突'],
+    [h.dracut_resume_module, '引导映像缺少 resume 模块'], [h.nvidia_preserve_vram, '未开启 NVIDIA 显存保留'],
+    [h.nvidia_tmp_on_disk, '显存目录未落盘'], [h.nvidia_services_ready, '休眠服务未启用']
+  ]
+  return checks.filter(([ok]) => !ok).map(([, msg]) => msg).join('、')
+})
+const sleep = computed(() => {
+  const s = props.acpiPatchStatus
+  if (s.hook_missing || s.message?.includes('缺少引导挂钩')) return '缺少引导挂钩'
+  if (!s.dsdt_applied) return '未部署'
+  if (!s.active_in_kernel) return '待重启'
+  if ((s.ssdt_sound_needed && !s.ssdt_sound_applied) || (s.ssdt_d3cold_needed && !s.ssdt_d3cold_applied)) return '部分补丁待部署'
+  return '生效中'
+})
+const summary = computed(() => {
+  if (!props.synced) return '等待守护服务同步系统状态'
+  const issues = []
+  if (!props.driverStatus.ready) issues.push('驱动待检查')
+  if (!props.hibernateStatus.all_healthy) issues.push('休眠待检查')
+  if (sleep.value !== '生效中') issues.push('睡眠补丁' + sleep.value)
+  return issues.join(' · ') || '驱动、睡眠与休眠配置均已就绪'
+})
+async function copy() {
+  const text = specs.value.map(([name, value]) => name + '  ' + value).join('\n')
+  try {
+    if (navigator.clipboard) await navigator.clipboard.writeText(text)
+    else throw Error()
+    emit('notice', '设备信息已复制', 'success')
+  } catch {
+    const field = document.createElement('textarea')
+    field.value = text
+    document.body.appendChild(field)
+    field.select()
+    const copied = document.execCommand('copy')
+    field.remove()
+    if (copied) emit('notice', '设备信息已复制', 'success')
+    else emit('notice', '剪贴板不可用，请选择设备信息手动复制', 'error')
+  }
+}
 </script>
 
 <template>
-  <div class="bento-page">
-    <div class="sys-row-top">
-      <section class="glass-card">
-        <div class="card-head">
-          <strong>设备指纹</strong>
-          <button class="btn btn-secondary btn-sm" @click="$emit('refresh-status')">
-            <RefreshCw :size="12" :class="{ spinning: busy }" />
-            <span>刷新</span>
-          </button>
-        </div>
-        <div class="spec-grid">
-          <div class="spec-item">
-            <span>机型</span>
-            <strong>{{ driverStatus.hardware_info.product_name }}</strong>
-          </div>
-          <div class="spec-item">
-            <span>主板</span>
-            <strong>{{ driverStatus.hardware_info.board_name }}</strong>
-          </div>
-          <div class="spec-item">
-            <span>BIOS / EC</span>
-            <strong class="tabular">{{ driverStatus.hardware_info.bios_version }} · v{{ driverStatus.hardware_info.ec_version }}</strong>
-          </div>
-          <div class="spec-item">
-            <span>处理器</span>
-            <strong>{{ driverStatus.hardware_info.cpu_model }}</strong>
-          </div>
-          <div class="spec-item">
-            <span>独立显卡</span>
-            <strong>{{ driverStatus.hardware_info.gpu_model }}</strong>
-          </div>
-          <div class="spec-item">
-            <span>内核</span>
-            <strong class="tabular">{{ driverStatus.hardware_info.kernel_version }}</strong>
-          </div>
-        </div>
-      </section>
-
-      <section class="glass-card flex-card">
-        <div>
-          <div class="card-head">
-            <div class="head-title-row">
-              <strong>驱动通道</strong>
-              <span :class="driverStatus.ready ? 'status-ok' : 'status-warn'" class="mini-status">
-                {{ driverStatus.ready ? '就绪' : '异常' }}
-              </span>
-            </div>
-            <button
-              class="btn btn-secondary btn-sm"
-              @click="$emit('confirm-action', '加载驱动', '安装并加载 acpi_call 模块。', 'InstallDrivers')"
-            >
-              <Download :size="12" />
-              <span>加载驱动</span>
-            </button>
-          </div>
-          <div class="info-list">
-            <div class="info-row">
-              <span>acpi_call</span>
-              <strong :class="driverStatus.acpi_call_loaded ? 'status-ok' : 'status-warn'">
-                {{ driverStatus.acpi_call_loaded ? '已挂载' : '未挂载' }}
-              </strong>
-            </div>
-            <div class="info-row">
-              <span>Uniwill</span>
-              <strong :class="driverStatus.uniwill_loaded ? 'status-ok' : 'status-muted'">
-                {{ driverStatus.uniwill_loaded ? '已加载' : '未加载' }}
-              </strong>
-            </div>
-            <div class="info-row">
-              <span>物理按键</span>
-              <strong :class="driverStatus.hotkey_ready ? 'status-ok' : 'status-muted'" class="tabular">
-                {{ driverStatus.hotkey_ready ? (driverStatus.hotkey_device || '就绪') : '未检测到' }}
-              </strong>
-            </div>
-          </div>
-        </div>
-      </section>
+  <div class="bento-page system-page">
+    <div class="headline">
+      <strong>{{ summary }}</strong>
+      <button class="text-btn" :disabled="busy" @click="emit('refresh-status')"><RefreshCw :size="14" :class="{ spinning: pending === 'GetStatus' }" />刷新</button>
     </div>
-
-    <div class="sys-row-bottom">
-      <section class="glass-card flex-card">
-        <div>
-          <div class="card-head">
-            <strong>S4 休眠防黑屏</strong>
-            <span :class="hibernateStatus.all_healthy ? 'status-ok' : 'status-warn'">
-              {{ hibernateStatus.all_healthy ? '就绪' : '待加固' }}
-            </span>
-          </div>
-          <div class="info-list">
-            <div class="info-row">
-              <span>resume 参数</span>
-              <strong :class="hibernateStatus.kernel_resume_configured ? 'status-ok' : 'status-err'">
-                {{ hibernateStatus.kernel_resume_configured ? '已配置' : '未配置' }}
-              </strong>
-            </div>
-            <div class="info-row">
-              <span>SWAP</span>
-              <strong :class="hibernateStatus.swap_sufficient && !hibernateStatus.zram_priority_conflict ? 'status-ok' : 'status-warn'" class="tabular">
-                {{ hibernateStatus.swap_size_gb }}G / {{ hibernateStatus.ram_size_gb }}G
-              </strong>
-            </div>
-            <div class="info-row">
-              <span>显存落盘</span>
-              <strong :class="hibernateStatus.nvidia_tmp_on_disk ? 'status-ok' : 'status-warn'">
-                {{ hibernateStatus.nvidia_tmp_on_disk ? '/var/tmp' : '未配置' }}
-              </strong>
-            </div>
-            <div class="info-row">
-              <span>休眠服务 · dracut</span>
-              <strong :class="hibernateStatus.nvidia_services_ready && hibernateStatus.dracut_resume_module ? 'status-ok' : 'status-warn'">
-                {{ hibernateStatus.nvidia_services_ready ? '已启用' : '未启用' }} · {{ hibernateStatus.dracut_resume_module ? '已注入' : '未注入' }}
-              </strong>
-            </div>
-          </div>
-        </div>
-
-        <div class="btn-row">
-          <button
-            class="btn btn-secondary btn-sm"
-            :disabled="busy"
-            @click="$emit('confirm-action', '回滚休眠配置', '移除已部署的休眠引导配置与 dracut 模块。', 'RollbackHibernateFix')"
-          >
-            <Undo2 :size="12" />
-            <span>回滚</span>
-          </button>
-          <button
-            class="btn btn-primary btn-sm"
-            :disabled="busy"
-            @click="$emit('confirm-action', '加固 S4 休眠链路', '配置 GRUB resume、NVIDIA 显存落盘并重建引导映像。', 'InstallHibernateFix')"
-          >
-            <ShieldCheck :size="12" />
-            <span>一键加固</span>
-          </button>
+    <div class="system-grid">
+      <section class="glass-card">
+        <div class="card-head"><strong><Laptop :size="18" />设备信息</strong><button class="text-btn" :disabled="!synced" @click="copy"><Copy :size="14" />复制</button></div>
+        <div class="spec-grid copyable">
+          <div v-for="[key,value] in specs" :key="key"><span class="muted">{{ key }}</span><strong>{{ value || '—' }}</strong></div>
         </div>
       </section>
-
-      <section class="glass-card flex-card">
-        <div>
-          <div class="card-head">
-            <strong>S3 睡眠防护</strong>
-            <span :class="acpiPatchStatus.dsdt_applied ? 'status-ok' : 'status-muted'">
-              {{ acpiPatchStatus.dsdt_applied ? '已部署' : '未部署' }}
-            </span>
-          </div>
-          <div class="info-list">
-            <div class="info-row">
-              <span>DSDT (PEHP=0)</span>
-              <strong :class="acpiPatchStatus.dsdt_applied ? 'status-ok' : 'status-muted'">
-                {{ acpiPatchStatus.dsdt_applied ? (acpiPatchStatus.active_in_kernel ? '生效中' : '待重启') : '未部署' }}
-              </strong>
-            </div>
-            <div class="info-row">
-              <span>SSDT 声卡</span>
-              <strong :class="acpiPatchStatus.ssdt_sound_needed ? (acpiPatchStatus.ssdt_sound_applied ? 'status-ok' : 'status-muted') : 'status-accent'">
-                {{ acpiPatchStatus.ssdt_sound_needed ? (acpiPatchStatus.ssdt_sound_applied ? '已挂载' : '未挂载') : '无需部署' }}
-              </strong>
-            </div>
-            <div class="info-row">
-              <span>SSDT D3cold</span>
-              <strong :class="acpiPatchStatus.ssdt_d3cold_needed ? (acpiPatchStatus.ssdt_d3cold_applied ? 'status-ok' : 'status-muted') : 'status-accent'">
-                {{ acpiPatchStatus.ssdt_d3cold_needed ? (acpiPatchStatus.ssdt_d3cold_applied ? '已挂载' : '未挂载') : '无需部署' }}
-              </strong>
-            </div>
-          </div>
+      <section class="glass-card">
+        <div class="card-head"><strong><CircuitBoard :size="18" />驱动通道</strong>
+          <span :class="driverStatus.ready ? 'status-ok' : 'status-warn'">{{ !synced ? '待同步' : driverStatus.ready ? '就绪' : '待检查' }}</span>
         </div>
-
+        <div class="line">acpi_call<strong>{{ driverStatus.acpi_call_loaded ? '已加载' : driverStatus.acpi_call_installed ? '已安装 · 未加载' : '未检测到' }}</strong></div>
+        <div class="line">Uniwill<strong>{{ driverStatus.uniwill_loaded ? '已加载' : '未加载' }}</strong></div>
+        <div class="line">物理热键<strong class="copyable">{{ driverStatus.hotkey_ready ? driverStatus.hotkey_device || '就绪' : '未检测到' }}</strong></div>
+        <details v-if="synced"><summary>检测详情</summary><p class="copyable">{{ driverStatus.message }} {{ driverStatus.hotkey_name }}</p></details>
         <div class="btn-row">
-          <button
-            class="btn btn-secondary btn-sm"
-            :disabled="busy || !acpiPatchStatus.dsdt_applied"
-            @click="$emit('confirm-action', '回滚 ACPI 补丁', '移除已部署的 DSDT / SSDT 补丁，重启生效。', 'RollbackAcpiPatches')"
-          >
-            <Undo2 :size="12" />
-            <span>回滚</span>
-          </button>
-          <button
-            class="btn btn-primary btn-sm"
-            :disabled="busy"
-            @click="$emit('confirm-action', '部署 ACPI 补丁', '注入 DSDT PEHP=0 并重建内核引导映像，重启生效。', 'InstallAcpiPatches')"
-          >
-            <ShieldCheck :size="12" />
-            <span>部署 / 更新</span>
-          </button>
+          <button class="btn btn-sm" :class="driverStatus.ready ? 'btn-secondary' : 'btn-primary'" :disabled="busy" @click="emit('confirm-action','加载驱动','安装并加载 acpi_call 模块。','InstallDrivers')"><Download :size="14" />{{ pending === 'InstallDrivers' ? '正在加载…' : '加载驱动' }}</button>
+        </div>
+      </section>
+      <section class="glass-card">
+        <div class="card-head"><strong><Power :size="17" />S4 休眠防黑屏</strong><span :class="hibernateStatus.all_healthy ? 'status-ok' : 'status-warn'">{{ !synced ? '待同步' : hibernateStatus.all_healthy ? '就绪' : '待检查' }}</span></div>
+        <p v-if="synced && !hibernateStatus.all_healthy" class="issue status-warn">{{ problems || hibernateStatus.summary }}</p>
+        <div class="line">物理 SWAP / 内存<strong>{{ hibernateStatus.swap_size_gb }} / {{ hibernateStatus.ram_size_gb }} GB</strong></div>
+        <div class="line">引导恢复参数<strong>{{ hibernateStatus.kernel_resume_configured ? '已配置' : '未配置' }}</strong></div>
+        <div class="line">NVIDIA 显存保留<strong>{{ hibernateStatus.nvidia_preserve_vram ? '已开启' : '未开启' }}</strong></div>
+        <details><summary>检测详情</summary><p class="copyable">{{ hibernateStatus.summary }}</p>
+          <p class="copyable">{{ hibernateStatus.swap_device }} · {{ hibernateStatus.kernel_resume_param }}</p>
+          <p>显存落盘 {{ hibernateStatus.nvidia_tmp_on_disk ? '已配置' : '未配置' }} · 休眠服务 {{ hibernateStatus.nvidia_services_ready ? '已启用' : '未启用' }} · resume 模块 {{ hibernateStatus.dracut_resume_module ? '已注入' : '未注入' }}</p>
+        </details>
+        <div class="btn-row">
+          <button class="btn btn-danger btn-sm" :disabled="busy" @click="emit('confirm-action','回滚休眠配置','移除已部署的休眠引导配置与 dracut 模块。','RollbackHibernateFix')"><Undo2 :size="14" />{{ pending === 'RollbackHibernateFix' ? '回滚中…' : '回滚' }}</button>
+          <button class="btn btn-sm" :class="hibernateStatus.all_healthy ? 'btn-secondary' : 'btn-primary'" :disabled="busy" @click="emit('confirm-action','加固 S4 休眠链路','配置 GRUB resume、NVIDIA 显存落盘并重建引导映像。','InstallHibernateFix')"><ShieldCheck :size="14" />{{ pending === 'InstallHibernateFix' ? '正在加固…' : '一键加固' }}</button>
+        </div>
+      </section>
+      <section class="glass-card">
+        <div class="card-head"><strong><Moon :size="17" />S3 睡眠防护</strong><span :class="sleep === '生效中' ? 'status-ok' : 'status-warn'">{{ synced ? sleep : '待同步' }}</span></div>
+        <div class="line">DSDT · PEHP=0<strong>{{ acpiPatchStatus.active_in_kernel ? '生效中' : sleep }}</strong></div>
+        <div class="line">SSDT · 声卡<strong>{{ acpiPatchStatus.ssdt_sound_needed ? (acpiPatchStatus.ssdt_sound_applied ? '已部署' : '未部署') : '无需部署' }}</strong></div>
+        <div class="line">SSDT · D3cold<strong>{{ acpiPatchStatus.ssdt_d3cold_needed ? (acpiPatchStatus.ssdt_d3cold_applied ? '已部署' : '未部署') : '无需部署' }}</strong></div>
+        <details><summary>检测详情</summary><p class="copyable">{{ acpiPatchStatus.message }}</p></details>
+        <div class="btn-row">
+          <button class="btn btn-danger btn-sm" :disabled="busy || !acpiPatchStatus.dsdt_applied" @click="emit('confirm-action','回滚 ACPI 补丁','移除已部署的 DSDT 与 SSDT 补丁，重启生效。','RollbackAcpiPatches')"><Undo2 :size="14" />{{ pending === 'RollbackAcpiPatches' ? '回滚中…' : '回滚' }}</button>
+          <button class="btn btn-sm" :class="sleep === '生效中' ? 'btn-secondary' : 'btn-primary'" :disabled="busy" @click="emit('confirm-action','部署 ACPI 补丁','注入 DSDT PEHP=0 并重建内核引导映像，重启生效。','InstallAcpiPatches')"><ShieldCheck :size="14" />{{ pending === 'InstallAcpiPatches' ? '正在部署…' : '部署 / 更新' }}</button>
         </div>
       </section>
     </div>
@@ -207,66 +116,20 @@ defineEmits<{
 </template>
 
 <style scoped>
-.sys-row-top {
-  display: grid;
-  grid-template-columns: 1.35fr 1fr;
-  gap: 14px;
-  align-items: start;
-}
-
-.sys-row-bottom {
-  display: grid;
-  grid-template-columns: 1.12fr 1fr;
-  gap: 14px;
-  align-items: stretch;
-}
-
-.flex-card {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-}
-
-.head-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.mini-status {
-  font-size: 11.5px;
-}
-
-.spec-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.spec-item {
-  padding: 8px 11px;
-  border-radius: var(--radius-sm);
-  background: var(--glass-sub-bg);
-  border: 1px solid var(--glass-divider);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.spec-item span {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.spec-item strong {
-  font-size: 12px;
-  word-break: break-word;
-}
-
-@media (max-width: 900px) {
-  .sys-row-top,
-  .sys-row-bottom {
-    grid-template-columns: 1fr;
-  }
-}
+.headline, .line { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.headline { padding: 10px var(--pad); background: var(--glass-bar-bg); border-radius: 12px; font-size: 13px; }
+.system-grid { flex: 1; display: grid; gap: var(--gap); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.system-grid section { display: flex; flex-direction: column; font-size: 13px; }
+.spec-grid { flex: 1; display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px 16px; }
+.spec-grid strong { display: block; margin-top: 4px; }
+.line { border-top: 1px solid var(--glass-divider); min-height: 33px; color: var(--text-secondary); }
+.line strong { text-align: right; color: var(--text-primary); }
+.issue { margin-bottom: 8px; font-size: 12px; }
+.btn-row { margin-top: auto; padding-top: 10px; justify-content: flex-end; }
+.btn-row .btn-danger { margin-right: auto; }
+summary { cursor: pointer; color: var(--accent); font-size: 12px; }
+details { padding-top: 8px; }
+details p { margin-top: 6px; color: var(--text-secondary); font-size: 12px; }
+@container (max-width: 670px) { .system-grid { grid-template-columns: 1fr; } }
+@media (max-height: 680px) { .line { min-height: 27px; } .card-head { margin-bottom: 6px; } .btn-row { padding-top: 6px; } details { padding-top: 4px; } .headline { padding-block: 6px; } }
 </style>

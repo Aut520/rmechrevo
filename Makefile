@@ -29,7 +29,7 @@ frontend:
 	@cd frontend && npm run build
 
 test: frontend
-	@cargo test --lib
+	@cargo test --locked --release --lib
 
 build: check-deps frontend
 	@cargo build --release --bin rmechrevo --bin rmechrevo-daemon

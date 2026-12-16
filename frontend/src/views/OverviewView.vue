@@ -2,112 +2,54 @@
 <script setup lang="ts">
 import TelemetryDashboard from '../components/overview/TelemetryDashboard.vue'
 import ModeSelector from '../components/overview/ModeSelector.vue'
-import CustomTuningPanel from '../components/overview/CustomTuningPanel.vue'
 import HardwareSwitches from '../components/overview/HardwareSwitches.vue'
 import TopologyBanner from '../components/overview/TopologyBanner.vue'
-import type { Telemetry, CustomTuningConfig } from '../types'
+import type { Telemetry, BatteryInfo, Sample, GpuModeCode } from '../types'
 
 defineProps<{
   telemetry: Telemetry
+  samples: Sample[]
   currentMode: number
   silentTurbo: boolean
   fanBoost: boolean
   winLock: boolean
   touchpadDisabled: boolean
-  gpuMode: string
-  gpuModeCode: string
+  fnLock: boolean
+  gpuModeCode: GpuModeCode
   pendingGpuMode: string | null
-  tuning: CustomTuningConfig
-  cpuUnlocked: boolean
-  tuningDirty: boolean
-  cpuMaxPl1: number
-  cpuMaxPl2: number
-  validation: string | null
+  battery: BatteryInfo
+  hasBattery: boolean
   busy: boolean
+  synced: boolean
+  tuningInfo: string
 }>()
-
 defineEmits<{
-  (e: 'select-mode', modeId: number): void
-  (e: 'toggle-silent-turbo'): void
-  (e: 'toggle-fan-boost'): void
-  (e: 'toggle-win-lock'): void
-  (e: 'toggle-touchpad'): void
-  (e: 'toggle-cpu-unlock'): void
-  (e: 'edit-tuning'): void
-  (e: 'restore-tuning'): void
-  (e: 'apply-tuning'): void
-  (e: 'confirm-action', title: string, detail: string, action: string, payload?: Record<string, any>): void
+  'select-mode': [id: number]
+  'toggle-silent-turbo': []
+  'toggle-fan-boost': []
+  'toggle-win-lock': []
+  'toggle-touchpad': []
+  'toggle-fn-lock': []
+  power: []
+  tune: []
 }>()
 </script>
 
 <template>
-  <div class="bento-page">
-    <div class="bento-row-top">
-      <ModeSelector
-        :current-mode="currentMode"
-        :silent-turbo="silentTurbo"
-        :busy="busy"
-        @select-mode="modeId => $emit('select-mode', modeId)"
-        @toggle-silent-turbo="$emit('toggle-silent-turbo')"
-      />
-      <TelemetryDashboard :telemetry="telemetry" />
-    </div>
-
-    <CustomTuningPanel
-      v-if="currentMode === 3"
-      :tuning="tuning"
-      :cpu-unlocked="cpuUnlocked"
-      :tuning-dirty="tuningDirty"
-      :cpu-max-pl1="cpuMaxPl1"
-      :cpu-max-pl2="cpuMaxPl2"
-      :validation="validation"
-      :busy="busy"
-      @toggle-cpu-unlock="$emit('toggle-cpu-unlock')"
-      @edit-tuning="$emit('edit-tuning')"
-      @restore-tuning="$emit('restore-tuning')"
-      @apply-tuning="$emit('apply-tuning')"
-    />
-
-    <div class="bento-row-bottom">
-      <HardwareSwitches
-        :fan-boost="fanBoost"
-        :win-lock="winLock"
-        :touchpad-disabled="touchpadDisabled"
-        :busy="busy"
-        @toggle-fan-boost="$emit('toggle-fan-boost')"
-        @toggle-win-lock="$emit('toggle-win-lock')"
-        @toggle-touchpad="$emit('toggle-touchpad')"
-      />
-      <TopologyBanner
-        :gpu-mode="gpuMode"
-        :gpu-mode-code="gpuModeCode"
-        :pending-gpu-mode="pendingGpuMode"
-        :busy="busy"
-        @confirm-action="(title, detail, action, payload) => $emit('confirm-action', title, detail, action, payload)"
-      />
-    </div>
+  <div class="bento-page overview">
+    <ModeSelector :current-mode="currentMode" :silent-turbo="silentTurbo" :busy="busy" :info="tuningInfo" :synced="synced"
+      @select-mode="$emit('select-mode', $event)" @toggle-silent-turbo="$emit('toggle-silent-turbo')" @tune="$emit('tune')" />
+    <TelemetryDashboard :telemetry="telemetry" :samples="samples" />
+    <HardwareSwitches :fn-lock="fnLock" :fan-boost="fanBoost" :win-lock="winLock" :touchpad-disabled="touchpadDisabled" :busy="busy"
+      @toggle-fan-boost="$emit('toggle-fan-boost')" @toggle-win-lock="$emit('toggle-win-lock')"
+      @toggle-touchpad="$emit('toggle-touchpad')" @toggle-fn-lock="$emit('toggle-fn-lock')" />
+    <TopologyBanner :gpu-mode-code="gpuModeCode" :pending-gpu-mode="pendingGpuMode" :battery="battery" :has-battery="hasBattery" :synced="synced" @power="$emit('power')" />
   </div>
 </template>
 
 <style scoped>
-.bento-row-top {
-  display: grid;
-  grid-template-columns: 1.38fr 1fr;
-  gap: 14px;
-  align-items: stretch;
-}
-
-.bento-row-bottom {
-  display: grid;
-  grid-template-columns: 1fr 1.12fr;
-  gap: 14px;
-  align-items: stretch;
-}
-
-@media (max-width: 920px) {
-  .bento-row-top,
-  .bento-row-bottom {
-    grid-template-columns: 1fr;
-  }
+.overview { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); align-content: start; align-items: stretch; }
+@container (max-width: 695px) {
+  .overview { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

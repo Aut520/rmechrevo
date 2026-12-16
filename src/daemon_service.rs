@@ -228,6 +228,7 @@ fn send_to_client(stream: &mut UnixStream, event: &IpcEvent) {
 }
 
 fn validate_custom_tuning(cfg: &CustomTuningConfig) -> Result<(), String> {
+    cfg.fan_tables()?;
     if !(35..=140).contains(&cfg.cpu_pl1) {
         return Err(format!("CPU PL1 超出有效范围 (35..=140): {}", cfg.cpu_pl1));
     }
@@ -390,7 +391,7 @@ fn apply_mode_transition(
             mode_name: target_mode.name().to_string(),
             source: source.to_string(),
             result: if target_is_custom {
-                "已应用自定义性能参数".to_string()
+                tuning_msg.clone()
             } else {
                 mode_msg.clone()
             },
@@ -1336,6 +1337,7 @@ fn handle_client(
                         &clients,
                         &IpcEvent::TuningResult {
                             success: false,
+                            config: Some(config),
                             message: err_msg,
                         },
                     );
@@ -1359,7 +1361,7 @@ fn handle_client(
                     &profile_mgr,
                     &tuning_mgr,
                     PerformanceMode::Custom,
-                    Some(config),
+                    Some(config.clone()),
                     &clients,
                     "自定义模式",
                 ) {
@@ -1368,6 +1370,7 @@ fn handle_client(
                             &clients,
                             &IpcEvent::TuningResult {
                                 success: true,
+                                config: Some(config),
                                 message: tuning_msg,
                             },
                         );
@@ -1377,6 +1380,7 @@ fn handle_client(
                             &clients,
                             &IpcEvent::TuningResult {
                                 success: false,
+                                config: Some(config),
                                 message: e,
                             },
                         );

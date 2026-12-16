@@ -16,6 +16,8 @@ pub struct AcpiPatchStatus {
     pub ssdt_d3cold_applied: bool,
     pub ssdt_d3cold_needed: bool,
     pub active_in_kernel: bool,
+    #[serde(default)]
+    pub hook_missing: bool,
     pub message: String,
 }
 
@@ -81,6 +83,7 @@ impl AcpiPatchManager {
             ssdt_d3cold_applied,
             ssdt_d3cold_needed,
             active_in_kernel,
+            hook_missing: dsdt_file_exists && !hook_installed,
             message,
         }
     }

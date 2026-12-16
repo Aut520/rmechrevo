@@ -79,6 +79,8 @@ impl TrayMenuHandles {
                 None => "当前模式：连接中".to_string(),
             };
             let _ = handles.mode_submenu.set_text(title);
+            let _ = handles.mode_submenu.set_enabled(mode.is_some());
+            let _ = handles.fan_i.set_enabled(mode.is_some());
             let _ = handles.rage_i.set_checked(mode == Some(0));
             let _ = handles.bal_i.set_checked(mode == Some(1));
             let _ = handles.off_i.set_checked(mode == Some(2));
@@ -277,7 +279,11 @@ fn send_command(
 #[tauri::command]
 fn hide_window(app_handle: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app_handle.get_webview_window("main") {
-        window.hide().map_err(|e| e.to_string())?;
+        if app_handle.tray_by_id("RMechrevo").is_some() {
+            window.hide().map_err(|e| e.to_string())?;
+        } else {
+            window.minimize().map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -377,12 +383,19 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
             get_system_info,
             get_hibernate_status,
             get_acpi_patch_status,
-            check_ipc_connected
+            check_ipc_connected,
+            crate::desktop::startup_state,
+            crate::desktop::configure_startup,
+            crate::desktop::matching_program
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                if window.app_handle().tray_by_id("RMechrevo").is_some() {
+                    let _ = window.hide();
+                } else {
+                    let _ = window.minimize();
+                }
             }
         })
         .setup(move |app| {
@@ -398,8 +411,10 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
                     let target_w = (logical_width as f64 * 0.62).round() as u32;
                     let target_h = (logical_height as f64 * 0.72).round() as u32;
 
-                    let w = target_w.clamp(1160, 1360);
-                    let h = target_h.clamp(740, 860);
+                    let w = target_w.clamp(1160, 1440)
+                        .min(logical_width.saturating_sub(32).max(960));
+                    let h = target_h.clamp(740, 960)
+                        .min(logical_height.saturating_sub(56).max(620));
 
                     let _ = window.set_size(tauri::LogicalSize::new(w, h));
                     let _ = window.center();
@@ -446,6 +461,7 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
             };
             let tray_handles_for_ipc = tray_handles.clone();
 
+            tray_handles.sync_mode(&app_handle, None);
             let tx_tray = cmd_tx.clone();
             let tx_tray_click = cmd_tx.clone();
             let fan_boost_tray = Arc::clone(&fan_boost);
@@ -461,9 +477,15 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(icon) = tray_icon {
                 tray_builder = tray_builder.icon(icon);
             }
-            let _tray = tray_builder
+            let tray = tray_builder
                 .on_menu_event(move |app, event| {
-                    match event.id.as_ref() {
+                    let id = event.id.as_ref();
+                    if matches!(id, "rage" | "bal" | "off" | "custom" | "fan")
+                        && !is_connected_tray.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    match id {
                         "show" => {
                             if let Some(window) = app.get_webview_window("main") {
                                 let _ = window.show();
@@ -512,7 +534,15 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 })
-                .build(app)?;
+                .build(app);
+            if let Err(error) = &tray {
+                crate::log_error!("[GUI] 托盘暂不可用，已打开控制中心窗口: {}", error);
+            }
+            if tray.is_err() || !std::env::args().any(|arg| arg == "--hidden") {
+                if let Some(window) = app.get_webview_window("main") {
+                    window.show()?;
+                }
+            }
 
             let cmd_rx_clone = Arc::clone(&cmd_rx);
             let cmd_tx_for_reconnect = cmd_tx.clone();

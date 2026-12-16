@@ -1,351 +1,173 @@
 <!-- Author: Aut520 <aut@autkc.com> | https://github.com/Aut520/rmechrevo | GPL-3.0 -->
 <script setup lang="ts">
-import { computed } from 'vue'
-import { Check } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import { Check, Keyboard, Sun, Palette, Star, Sparkles } from 'lucide-vue-next'
 import { colors, breathingColors } from '../constants'
 import type { RgbState, ColorItem } from '../types'
-
-const props = defineProps<{
-  rgb: RgbState
-  fnLock: boolean
-  busy: boolean
+const props = defineProps<{ rgb: RgbState; fnLock: boolean; busy: boolean }>()
+const emit = defineEmits<{
+  'set-rgb-power': [enabled: boolean]
+  'set-rgb-brightness': [percent: number]
+  'select-rgb-effect': [effect: number]
+  'select-rgb-color': [value: ColorItem['value']]
+  'toggle-fn-lock': []
 }>()
-
-defineEmits<{
-  (e: 'set-rgb-power', enabled: boolean): void
-  (e: 'set-rgb-brightness', percent: number): void
-  (e: 'select-rgb-effect', modeIdx: number): void
-  (e: 'select-rgb-color', color: ColorItem): void
-  (e: 'toggle-fn-lock'): void
-}>()
-
+const rows = [
+  'Esc F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 Ins Del',
+  '~ 1 2 3 4 5 6 7 8 9 0 - = Backspace',
+  'Tab Q W E R T Y U I O P [ ] ＼',
+  'Caps A S D F G H J K L ； ’ Enter',
+  'Shift Z X C V B N M , . / Shift ↑ End',
+  'Ctrl Fn Win Alt Space Alt Ctrl ← ↓ →'
+].map(row => row.split(' '))
+const numpad = 'PrtSc Home PgUp PgDn Num / * - 7 8 9 + 4 5 6 1 2 3 Enter 0 .'.split(' ')
+const weights: Record<string, number> = { Backspace: 2, Tab: 1.5, Caps: 1.75, Shift: 1.6, Enter: 2.2, Space: 6, Ctrl: 1.2 }
 const isLit = computed(() => props.rgb.enabled && props.rgb.brightness > 0)
-const isRainbow = computed(() => props.rgb.effect_mode === 1)
-const isBreathing = computed(() => props.rgb.effect_mode === 2)
-const showColorPicker = computed(() => isLit.value && !isRainbow.value)
-const activePalette = computed(() => (isBreathing.value ? breathingColors : colors))
-
-const effectiveRgb = computed<[number, number, number]>(() => {
-  if (!isBreathing.value) {
-    return [props.rgb.r, props.rgb.g, props.rgb.b]
-  }
-  let best = breathingColors[3]
-  let minDist = Number.POSITIVE_INFINITY
-  for (const item of breathingColors) {
-    const dr = props.rgb.r - item.value[0]
-    const dg = props.rgb.g - item.value[1]
-    const db = props.rgb.b - item.value[2]
-    const dist = dr * dr + dg * dg + db * db
-    if (dist < minDist) {
-      minDist = dist
-      best = item
-    }
-  }
-  return best.value
+const rainbow = computed(() => props.rgb.effect_mode === 1)
+const breathing = computed(() => props.rgb.effect_mode === 2)
+const palette = computed(() => breathing.value ? breathingColors : colors)
+const effective = computed(() => {
+  const { r, g, b } = props.rgb
+  const raw = [r, g, b]
+  if (!breathing.value) return raw
+  const distance = (color: ColorItem) => color.value.reduce((sum, n, i) => sum + (n - raw[i]) ** 2, 0)
+  return breathingColors.reduce((best, c) => distance(c) < distance(best) ? c : best).value
 })
-
-function isColorSelected(color: ColorItem) {
-  const [r, g, b] = effectiveRgb.value
-  return r === color.value[0] && g === color.value[1] && b === color.value[2]
+const hex = computed(() => '#' + effective.value.map(n => n.toString(16).padStart(2, '0')).join(''))
+const effects = ['常亮', '彩虹', '呼吸']
+const favorites = ref<string[]>([])
+const error = ref('')
+const storageKey = 'rmechrevo_favorites'
+try {
+  favorites.value = JSON.parse(localStorage.getItem(storageKey) || '[]').filter((c: string) => /^#[a-f0-9]{6}$/.test(c)).slice(0, 6)
+} catch { error.value = '读取收藏颜色失败' }
+function favorite() {
+  const color = hex.value
+  const next = favorites.value.includes(color) ? favorites.value.filter(c => c !== color) : [color, ...favorites.value].slice(0, 6)
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(next))
+    favorites.value = next
+    error.value = ''
+  } catch { error.value = '无法保存收藏颜色' }
+}
+function chooseColor(event: Event) {
+  const input = event.target as HTMLInputElement
+  select(input.value)
+  input.value = hex.value
+}
+function select(color: string) {
+  error.value = ''
+  const n = parseInt(color.slice(1), 16)
+  if (n === 0) {
+    error.value = '硬件将纯黑映射为白色，请用总开关关闭背光'
+    return
+  }
+  emit('select-rgb-color', [n >> 16, (n >> 8) & 255, n & 255])
 }
 </script>
 
 <template>
-  <div class="bento-page">
-    <section class="glass-card">
+  <div class="bento-page keyboard-page">
+    <section class="glass-card preview">
       <div class="card-head">
-        <strong>键盘背光</strong>
-        <button
-          role="switch"
-          :aria-checked="isLit ? 'true' : 'false'"
-          aria-label="键盘背光总开关"
-          class="ios-toggle"
-          :class="{ on: isLit }"
-          :disabled="busy"
-          @click="$emit('set-rgb-power', !isLit)"
-        >
-          <i />
-        </button>
+        <strong><Keyboard :size="19" />键盘背光</strong>
+        <div class="tools"><span class="muted">{{ isLit ? '单区 · ' + effects[rgb.effect_mode] + ' · ' + rgb.brightness + '%' : '已关闭' }}</span>
+          <button role="switch" :aria-checked="isLit" aria-label="键盘背光总开关" class="ios-toggle" :class="{ on: isLit }" :disabled="busy" @click="emit('set-rgb-power', !isLit)"><i /></button>
+        </div>
       </div>
-
-      <div
-        class="keyboard-visual"
-        :class="{ rainbow: isLit && isRainbow, breathing: isLit && isBreathing, off: !isLit }"
-        :style="{
-          '--key-color': `rgb(${effectiveRgb[0]}, ${effectiveRgb[1]}, ${effectiveRgb[2]})`,
-          '--key-glow': `rgba(${effectiveRgb[0]}, ${effectiveRgb[1]}, ${effectiveRgb[2]}, ${isLit ? (rgb.brightness / 100) * 0.55 : 0})`,
-          '--key-opacity': isLit ? Math.max(0.45, rgb.brightness / 100) : 0.24
-        }"
-      >
-        <div class="key-row" v-for="row in [15, 14, 13, 12]" :key="row">
-          <i v-for="key in row" :key="key" />
+      <div aria-hidden="true" class="keyboard-visual" :class="{ rainbow, breathing: breathing && isLit, off: !isLit }"
+        :style="{ '--key': hex, '--brightness': isLit ? rgb.brightness / 100 : 0 }">
+        <div class="alpha">
+          <div v-for="(row, i) in rows" :key="i" class="key-row">
+            <i v-for="(key,j) in row" :key="j" :style="{ flex: weights[key] || 1 }">{{ key === 'Space' ? '' : key }}</i>
+          </div>
         </div>
-        <div class="key-row bottom">
-          <i /><i /><i /><i class="space" /><i /><i /><i />
-        </div>
+        <div class="numpad"><i v-for="(key, i) in numpad" :key="i" :class="{ tall: key === '+' || key === 'Enter', wide: key === '0' }">{{ key }}</i></div>
       </div>
     </section>
-
-    <div v-if="isLit" class="kbd-controls-grid" :class="{ single: !showColorPicker }">
-      <section class="glass-card controls-card">
-        <div class="ctrl-block">
-          <div class="ctrl-head">
-            <strong>灯效</strong>
-          </div>
-          <div class="capsule-group">
-            <button
-              v-for="(name, modeIdx) in ['常亮', '彩虹', '呼吸']"
-              :key="name"
-              class="capsule-btn"
-              :class="{ active: rgb.effect_mode === modeIdx }"
-              :disabled="busy"
-              @click="$emit('select-rgb-effect', modeIdx)"
-            >
-              {{ name }}
-            </button>
-          </div>
-        </div>
-
-        <div class="ctrl-block">
-          <div class="ctrl-head">
-            <strong>亮度</strong>
-            <span class="card-head-sub tabular">{{ rgb.brightness }}%</span>
-          </div>
-          <div class="capsule-group">
-            <button
-              v-for="percent in [25, 50, 75, 100]"
-              :key="percent"
-              class="capsule-btn"
-              :class="{ active: rgb.brightness === percent }"
-              :disabled="busy"
-              @click="$emit('set-rgb-brightness', percent)"
-            >
-              {{ percent }}%
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <section v-if="showColorPicker" class="glass-card">
-        <div class="card-head">
-          <strong>色彩</strong>
-        </div>
+    <section class="glass-card controls">
+      <div class="card-head"><strong><Sparkles :size="17" />灯光效果</strong></div>
+      <div class="capsule-group">
+        <button v-for="(name, i) in effects" :key="i" class="capsule-btn" :class="{active: rgb.effect_mode === i}" :aria-pressed="rgb.effect_mode === i" :disabled="busy || !isLit" @click="emit('select-rgb-effect', i)">{{ name }}</button>
+      </div>
+      <div class="card-head brightness"><strong><Sun :size="17" />亮度</strong></div>
+      <div class="capsule-group">
+        <button v-for="n in [25,50,75,100]" :key="n" class="capsule-btn" :class="{active: rgb.brightness === n}" :aria-pressed="rgb.brightness === n" :disabled="busy || !isLit" @click="emit('set-rgb-brightness',n)">{{ n }}%</button>
+      </div>
+    </section>
+    <section class="glass-card color-panel">
+      <div class="card-head"><strong><Palette :size="17" />背光颜色</strong>
+        <span v-if="!rainbow" class="muted">{{ breathing ? '硬件支持四种呼吸色' : hex.toUpperCase() }}</span>
+      </div>
+      <div v-if="rainbow" class="rainbow-note"><div />彩虹模式自动循环切换颜色</div>
+      <template v-else>
         <div class="swatches">
-          <button
-            v-for="color in activePalette"
-            :key="color.name"
-            class="swatch-btn"
-            :class="{ selected: isColorSelected(color) }"
-            :title="color.name"
-            :disabled="busy"
-            @click="$emit('select-rgb-color', color)"
-          >
-            <span class="swatch-circle" :style="{ background: color.hex }">
-              <Check
-                v-if="isColorSelected(color)"
-                :size="13"
-                :style="{ color: color.hex === '#ffffff' || color.hex === '#eab308' ? '#0f172a' : '#ffffff' }"
-              />
-            </span>
-            <small>{{ color.name }}</small>
+          <button v-for="c in palette" :key="c.name" :title="c.name" :aria-pressed="String(c.value) === String(effective)" :disabled="busy || !isLit" @click="emit('select-rgb-color',c.value)">
+            <i :style="{background: c.hex}"><Check v-if="String(c.value) === String(effective)" :size="15" /></i><small>{{ c.name }}</small>
           </button>
         </div>
-      </section>
-    </div>
-
-    <section class="glass-card fn-card">
-      <strong>Fn 键翻转</strong>
-      <button
-        role="switch"
-        :aria-checked="fnLock ? 'true' : 'false'"
-        aria-label="Fn 锁定开关"
-        class="ios-toggle"
-        :class="{ on: fnLock }"
-        :disabled="busy"
-        @click="$emit('toggle-fn-lock')"
-      >
-        <i />
-      </button>
+        <div v-if="!breathing" class="favorites">
+          <label><input type="color" :value="hex" :disabled="busy || !isLit" @change="chooseColor" />自定义</label>
+          <button :title="favorites.includes(hex) ? '取消收藏' : '收藏当前颜色，保留最近六种'" :aria-pressed="favorites.includes(hex)" @click="favorite"><Star :size="17" :fill="favorites.includes(hex) ? 'currentColor' : 'none'" /></button>
+          <button v-for="c in favorites" :key="c" class="saved" :title="c" :disabled="busy || !isLit" :style="{background:c}" @click="select(c)" />
+        </div>
+        <small v-if="error" class="status-err">{{ error }}</small>
+      </template>
     </section>
+    <section class="glass-card fn-card"><strong>Fn 键翻转</strong><button role="switch" :aria-checked="fnLock" aria-label="Fn 键翻转" class="ios-toggle" :class="{on: fnLock}" :disabled="busy" @click="emit('toggle-fn-lock')"><i /></button></section>
   </div>
 </template>
 
 <style scoped>
+.keyboard-page { display: grid; grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr); grid-template-rows: auto auto max-content; }
+.preview, .fn-card { grid-column: 1/-1; }
+.preview { display: flex; flex-direction: column; }
+.tools, .fn-card, .favorites, .favorites label { display: flex; align-items: center; gap: 12px; }
+.fn-card { justify-content: space-between; padding-block: 14px; }
 .keyboard-visual {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 14px;
-  border-radius: var(--radius-md);
-  background: var(--kbd-deck-bg);
-  border: 1px solid var(--kbd-deck-border);
-  box-shadow: inset 0 0 22px var(--key-glow);
-  opacity: var(--key-opacity);
-  transition: opacity 0.25s ease, box-shadow 0.25s ease;
-}
-
-.keyboard-visual.off {
-  box-shadow: none;
-}
-
-.keyboard-visual.off .key-row i {
-  border-color: rgba(255, 255, 255, 0.24);
-  box-shadow: none;
-}
-
-.keyboard-visual.rainbow {
-  background: linear-gradient(
-    120deg,
-    rgba(244, 63, 94, 0.28),
-    rgba(251, 191, 36, 0.25),
-    rgba(52, 211, 153, 0.26),
-    rgba(56, 189, 248, 0.28),
-    rgba(168, 85, 247, 0.28)
-  );
-  background-size: 220% 220%;
-  box-shadow: inset 0 0 24px rgba(168, 85, 247, 0.3);
-  animation: rainbow-flow 5s ease infinite;
-}
-
-.keyboard-visual.rainbow .key-row i {
-  border-color: rgba(255, 255, 255, 0.45);
-  box-shadow: 0 0 8px rgba(255, 255, 255, 0.18);
-}
-
-.keyboard-visual.breathing {
-  animation: breathe-glow 2.6s ease-in-out infinite;
-}
-
-@keyframes rainbow-flow {
-  0% {
-    background-position: 0% 50%;
-  }
-  50% {
-    background-position: 100% 50%;
-  }
-  100% {
-    background-position: 0% 50%;
-  }
-}
-
-@keyframes breathe-glow {
-  0%,
-  100% {
-    opacity: var(--key-opacity);
-  }
-  50% {
-    opacity: 0.32;
-  }
-}
-
-.key-row {
-  display: flex;
-  gap: 5px;
-}
-
-.key-row i {
+  --light: color-mix(in srgb, var(--key) calc(var(--brightness) * 70%), transparent);
+  background: #111421;
+  border: 1px solid rgba(255,255,255,.16);
+  border-radius: 15px;
+  display: grid;
+  grid-template-columns: minmax(0, 15fr) minmax(0, 4fr);
+  gap: 12px;
+  padding: 15px;
   flex: 1;
-  height: 22px;
-  border-radius: 5px;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid var(--key-color);
-  box-shadow: 0 0 7px var(--key-glow);
-  transition: border-color 0.25s ease, box-shadow 0.25s ease;
+  min-height: clamp(195px, 31vh, 315px);
+  color: #eef2ff;
+  font: 600 clamp(9px,1vw,13px) var(--font-sans);
+  box-shadow: inset 0 0 30px #0008;
 }
-
-.key-row.bottom i.space {
-  flex: 5;
+.alpha, .numpad { display: grid; grid-template-rows: repeat(6,1fr); gap: 6px; }
+.numpad { grid-template-columns: repeat(4,1fr); }
+.tall { grid-row: span 2; }
+.wide { grid-column: span 2; }
+.key-row { display: flex; gap: 6px; }
+.keyboard-visual i { min-width: 0; display: grid; place-items: center; border-radius: 5px; background: linear-gradient(#272938,#171827); border: 1px solid #ffffff24; font-style: normal; }
+.keyboard-visual:not(.off) i { border-color: var(--light); box-shadow: 0 2px 7px var(--light), inset 0 -2px 3px #0008; text-shadow: 0 0 6px var(--key); }
+.off i { color: #989aad; }
+.rainbow:not(.off) { background: linear-gradient(110deg,#fa4670,#ffca50,#29dbad,#44bbf8,#af81f8,#fa4670); background-size: 220% 100%; animation: flow 5s ease-in-out infinite alternate; box-shadow: inset 0 0 0 500px rgba(8,12,22,calc(1 - var(--brightness)*.88)); }
+.keyboard-visual.rainbow:not(.off) i { --light: transparent; text-shadow: none; }
+.breathing { animation: breathe 2s ease-in-out infinite alternate; }
+@keyframes flow { to { background-position: 100% 0; } }
+@keyframes breathe { to { filter: brightness(.62); } }
+.controls { display: flex; flex-direction: column; justify-content: center; }
+.brightness { margin-top: var(--gap); }
+.swatches { display: grid; gap: 8px; grid-template-columns: repeat(8,1fr); }
+.swatches button { display: grid; justify-items: center; gap: 6px; }
+.swatches i { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; color: #151727; }
+.swatches button[aria-pressed=true] i { outline: 2px solid var(--text-primary); outline-offset: 3px; }
+.favorites { border-top: 1px solid var(--glass-divider); margin-top: 16px; padding-top: 13px; font-size: 13px; gap: 9px; flex-wrap: wrap; }
+.favorites input { width: 30px; height: 26px; background: transparent; cursor: pointer; }
+.saved { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--glass-border); }
+.rainbow-note { color: var(--text-secondary); font-size: 13px; }
+.rainbow-note div { height: 16px; background: linear-gradient(90deg,#fa4670,#ffca50,#29dbad,#44bbf8,#af81f8); margin: 28px 0 14px; border-radius: 10px; }
+@container (max-width: 760px) {
+  .keyboard-visual { padding: 9px; gap: 7px; font-size: 8px; }
+  .key-row,.alpha,.numpad { gap: 4px; }
+  .swatches { gap: 3px; }
+  .swatches i { width: 23px; height: 23px; }
 }
-
-.kbd-controls-grid {
-  display: grid;
-  grid-template-columns: 1.05fr 1fr;
-  gap: 14px;
-  align-items: start;
-}
-
-.kbd-controls-grid.single {
-  grid-template-columns: 1fr;
-}
-
-.controls-card {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 14px;
-}
-
-.ctrl-block {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.ctrl-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.ctrl-head strong {
-  font-size: 13.5px;
-}
-
-.swatches {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 9px;
-}
-
-.swatch-btn {
-  padding: 11px 6px;
-  border-radius: var(--radius-md);
-  background: var(--glass-sub-bg);
-  border: 1px solid var(--glass-divider);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-}
-
-.swatch-btn:hover {
-  background: var(--pill-hover);
-  border-color: var(--glass-border-hover);
-}
-
-.swatch-btn.selected {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-}
-
-.swatch-circle {
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
-}
-
-.swatch-btn small {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
-.fn-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 17px;
-}
-
-.fn-card strong {
-  font-size: 13.5px;
-}
-
-@media (max-width: 880px) {
-  .kbd-controls-grid {
-    grid-template-columns: 1fr;
-  }
-}
+@container (max-width: 645px) { .keyboard-page { grid-template-columns: minmax(0,1fr); } .color-panel { min-height: 185px; } }
 </style>

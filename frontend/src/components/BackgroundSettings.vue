@@ -1,6 +1,9 @@
 <!-- Author: Aut520 <aut@autkc.com> | https://github.com/Aut520/rmechrevo | GPL-3.0 -->
 <script setup lang="ts">
 import { ref } from 'vue'
+import type { Automation } from '../types'
+import AutomationSettings from './AutomationSettings.vue'
+import ModalFrame from './ModalFrame.vue'
 import {
   X,
   Sparkles,
@@ -23,7 +26,9 @@ defineEmits<{
   (e: 'close'): void
 }>()
 
-const { appearance, refreshRandomWallpaper, resetAppearance, setLocalWallpaperFile } = useAppearance()
+const tab = ref<'appearance' | 'automation'>('appearance')
+const rules = defineModel<Automation>('rules', { required: true })
+const { appearance, storageError, wallpaperError, refreshRandomWallpaper, resetAppearance, setLocalWallpaperFile } = useAppearance()
 const fileInput = ref<HTMLInputElement | null>(null)
 const uploadError = ref('')
 
@@ -50,16 +55,20 @@ async function onFileChange(e: Event) {
 </script>
 
 <template>
-  <div class="drawer-overlay" @click="$emit('close')">
+  <ModalFrame class="drawer-overlay" label="外观与设置" @close="$emit('close')">
     <aside class="drawer-panel" @click.stop>
       <div class="drawer-header">
-        <h3>外观与壁纸</h3>
+        <div class="pill-switch">
+          <button :class="{ active: tab === 'appearance' }" @click="tab = 'appearance'">外观与壁纸</button>
+          <button :class="{ active: tab === 'automation' }" @click="tab = 'automation'">启动与自动化</button>
+        </div>
         <button class="drawer-close" title="关闭" @click="$emit('close')">
           <X :size="16" />
         </button>
       </div>
 
-      <div class="drawer-scroll">
+      <div v-if="tab === 'automation'" class="drawer-scroll"><AutomationSettings v-model="rules" /></div>
+      <div v-else class="drawer-scroll">
         <section class="drawer-section">
           <div class="section-label">背景来源</div>
           <div class="mode-grid">
@@ -151,6 +160,7 @@ async function onFileChange(e: Event) {
           </div>
         </section>
 
+        <p v-if="wallpaperError" class="status-warn">{{ wallpaperError }}</p>
         <section class="drawer-section">
           <div class="section-label">玻璃质感</div>
           <div class="two-col">
@@ -170,6 +180,7 @@ async function onFileChange(e: Event) {
               <Sun :size="14" />
               <span>浅色磨砂</span>
             </button>
+            <button class="mode-btn" :class="{ active: appearance.theme === 'system' }" @click="appearance.theme = 'system'">跟随系统</button>
           </div>
         </section>
 
@@ -192,6 +203,7 @@ async function onFileChange(e: Event) {
               <i class="swatch-dot" style="background: #38bdf8" />
               <span>晴空青</span>
             </button>
+            <button class="mode-btn" :class="{ active: appearance.accent === 'iris' }" @click="appearance.accent = 'iris'"><i class="swatch-dot" style="background:#ac93ff" />鸢尾紫</button>
           </div>
         </section>
 
@@ -216,57 +228,59 @@ async function onFileChange(e: Event) {
         </section>
 
         <section class="drawer-section">
+          <div class="section-label">布局密度</div>
+          <div class="two-col">
+            <button class="mode-btn" :class="{ active: appearance.density === 'regular' }" @click="appearance.density = 'regular'">标准</button>
+            <button class="mode-btn" :class="{ active: appearance.density === 'compact' }" @click="appearance.density = 'compact'">紧凑</button>
+          </div>
+          <label><input type="checkbox" v-model="appearance.adaptive" /> 根据壁纸亮度增强对比度</label>
+        </section>
+        <section class="drawer-section">
           <div class="slider-head">
             <span>毛玻璃模糊度</span>
             <strong class="tabular">{{ appearance.blur }}px</strong>
           </div>
-          <input v-model.number="appearance.blur" type="range" min="0" max="24" class="glass-range" />
+          <input aria-label="毛玻璃模糊度" v-model.number="appearance.blur" type="range" min="0" max="24" class="glass-range" />
 
           <div class="slider-head">
             <span>卡片不透明度</span>
             <strong class="tabular">{{ appearance.cardOpacity }}%</strong>
           </div>
-          <input v-model.number="appearance.cardOpacity" type="range" min="15" max="65" class="glass-range" />
+          <input aria-label="卡片不透明度" v-model.number="appearance.cardOpacity" type="range" min="15" max="80" class="glass-range" />
 
           <div class="slider-head">
-            <span>壁纸压暗遮罩</span>
+            <span>壁纸遮罩</span>
             <strong class="tabular">{{ appearance.overlayOpacity }}%</strong>
           </div>
-          <input v-model.number="appearance.overlayOpacity" type="range" min="0" max="60" class="glass-range" />
+          <input aria-label="壁纸遮罩" v-model.number="appearance.overlayOpacity" type="range" min="0" max="60" class="glass-range" />
         </section>
       </div>
 
+      <p v-if="storageError" class="status-err storage-error">{{ storageError }}</p>
       <div class="drawer-footer">
-        <button class="btn btn-secondary" @click="resetAppearance">
+        <button v-if="tab === 'appearance'" class="btn btn-secondary" @click="resetAppearance">
           <RotateCcw :size="13" />
           <span>恢复默认</span>
         </button>
         <button class="btn btn-primary" @click="$emit('close')">完成</button>
       </div>
     </aside>
-  </div>
+  </ModalFrame>
 </template>
 
 <style scoped>
-.drawer-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 200;
-  background: rgba(0, 0, 0, 0.28);
-  backdrop-filter: blur(3px);
-  -webkit-backdrop-filter: blur(3px);
-  display: flex;
-  justify-content: flex-end;
-  animation: fade-in 0.18s ease;
-}
-
+.drawer-overlay { justify-content: flex-end; }
+.two-col:has(> :nth-child(3)) { grid-template-columns: repeat(3, 1fr); }
+.storage-error { padding: 0 20px 12px; }
+.drawer-footer .btn-primary { margin-left: auto; }
 .drawer-panel {
-  width: 356px;
+  width: 395px;
   max-width: 92vw;
   height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--glass-drawer-bg);
+  font-size: 13px;
   backdrop-filter: blur(16px) saturate(145%);
   -webkit-backdrop-filter: blur(16px) saturate(145%);
   border-left: 1px solid var(--glass-border);
@@ -291,17 +305,6 @@ async function onFileChange(e: Event) {
   align-items: center;
   justify-content: space-between;
   border-bottom: 1px solid var(--glass-divider);
-}
-
-.drawer-header h3 {
-  font-size: 15px;
-  font-weight: 700;
-}
-
-.drawer-header p {
-  margin-top: 2px;
-  font-size: 11.5px;
-  color: var(--text-secondary);
 }
 
 .drawer-close {
@@ -352,7 +355,7 @@ async function onFileChange(e: Event) {
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   color: var(--text-primary);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .inline-action:hover {
@@ -368,7 +371,7 @@ async function onFileChange(e: Event) {
 
 .mode-btn {
   height: 36px;
-  padding: 0 10px;
+  padding: 0 7px;
   border-radius: var(--radius-sm);
   background: var(--glass-sub-bg);
   border: 1px solid var(--glass-border);

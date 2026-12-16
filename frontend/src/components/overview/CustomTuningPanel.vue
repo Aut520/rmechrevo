@@ -1,300 +1,163 @@
 <!-- Author: Aut520 <aut@autkc.com> | https://github.com/Aut520/rmechrevo | GPL-3.0 -->
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-import { Lock, Unlock, Undo2, Check } from 'lucide-vue-next'
+import { ref, computed, watch } from 'vue'
+import { X, Cpu, Monitor, Fan, RotateCcw, Save, Trash2, SlidersHorizontal } from 'lucide-vue-next'
 import type { CustomTuningConfig } from '../../types'
+import { defaultTuningConfig } from '../../constants'
+import { cloneConfig, differences, validateTuning } from '../../tuning'
+import ModalFrame from '../ModalFrame.vue'
+import FanEditor from './FanEditor.vue'
 
-const props = defineProps<{
-  tuning: CustomTuningConfig
-  cpuUnlocked: boolean
-  tuningDirty: boolean
-  cpuMaxPl1: number
-  cpuMaxPl2: number
-  validation: string | null
-  busy: boolean
-}>()
-
-const emit = defineEmits<{
-  (e: 'toggle-cpu-unlock'): void
-  (e: 'edit-tuning'): void
-  (e: 'restore-tuning'): void
-  (e: 'apply-tuning'): void
-}>()
-
-const restoredHint = ref(false)
-
-watch(
-  () => props.tuningDirty,
-  dirty => {
-    if (!dirty) restoredHint.value = false
+const props = defineProps<{ applied: CustomTuningConfig; currentMode: number; busy: boolean; applying: boolean; synced: boolean; info: string }>()
+const tuning = defineModel<CustomTuningConfig>({ required: true })
+const emit = defineEmits<{ close: []; apply: [] }>()
+const unlocked = ref(tuning.value.cpu_pl1 > 120)
+watch(() => tuning.value.cpu_pl1, value => {
+  if (value > 120 && value === props.applied.cpu_pl1) unlocked.value = true
+})
+const changed = computed(() => differences(tuning.value, props.applied))
+const validation = computed(() => validateTuning(tuning.value, unlocked.value))
+const groups = computed(() => [
+  { title: 'CPU 功耗', icon: Cpu, items: [
+    { key: 'cpu_pl1', label: 'SPL 持续', min: 35, max: unlocked.value ? 140 : 120, unit: 'W' },
+    { key: 'cpu_pl2', label: 'sPPT 短时', min: 35, max: 140, unit: 'W' },
+    { key: 'cpu_pl4', label: 'fPPT 峰值', min: 35, max: 215, unit: 'W' }
+  ] },
+  { title: 'GPU 性能', icon: Monitor, items: [
+    { key: 'gpu_core_offset', label: '核心偏移', min: -500, max: 500, unit: 'MHz' },
+    { key: 'gpu_mem_offset', label: '显存偏移', min: -1000, max: 1500, unit: 'MHz' },
+    { key: 'gpu_dynamic_boost', label: 'Dynamic Boost', min: 0, max: 25, unit: 'W' }
+  ] }
+] as const)
+function setUnlock(enabled: boolean) {
+  unlocked.value = enabled
+  if (!enabled && tuning.value.cpu_pl1 > 120) tuning.value.cpu_pl1 = 120
+}
+function restore(config: CustomTuningConfig) {
+  tuning.value = cloneConfig(config)
+  unlocked.value = config.cpu_pl1 > 120
+}
+function setFan(side: 'left' | 'right', duty: number, curve?: number[]) {
+  if (side === 'left') {
+    tuning.value.fan_left_duty = duty
+    tuning.value.fan_left_curve = curve
+  } else {
+    tuning.value.fan_right_duty = duty
+    tuning.value.fan_right_curve = curve
   }
-)
-
-function handleEdit() {
-  restoredHint.value = false
-  emit('edit-tuning')
 }
-
-function handleRestore() {
-  restoredHint.value = true
-  emit('restore-tuning')
+const presets = ref<{name: string; config: CustomTuningConfig}[]>([])
+const presetName = ref('')
+const selected = ref('')
+const saving = ref(false)
+const error = ref('')
+const storageKey = 'rmechrevo_tuning_presets'
+try {
+  const saved = JSON.parse(localStorage.getItem(storageKey) || '[]')
+  presets.value = saved.filter((item: any) => item?.name && item.config && !validateTuning(item.config, true))
+} catch { error.value = '读取预设失败' }
+function updatePresets(remove: boolean) {
+  const name = remove ? selected.value : presetName.value.trim()
+  if (!name) return
+  if (!remove && presets.value.some(item => item.name === name)) { error.value = '已有同名预设，请更换名称'; return }
+  const next = presets.value.filter(item => item.name !== name)
+  if (!remove) next.push({ name, config: cloneConfig(tuning.value) })
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(next))
+    presets.value = next
+    selected.value = remove ? '' : name
+    saving.value = false
+    presetName.value = error.value = ''
+  } catch { error.value = '保存预设失败，请检查本地存储空间' }
 }
-
-function handleApply() {
-  restoredHint.value = false
-  emit('apply-tuning')
+function loadSelected() {
+  const item = presets.value.find(item => item.name === selected.value)
+  if (item) restore(item.config)
 }
 </script>
 
 <template>
-  <section class="glass-card custom-panel">
-    <div class="card-head">
-      <div class="title-wrap">
-        <span class="white-dot" />
-        <strong>自定义参数</strong>
-      </div>
-
-      <div class="head-actions">
-        <div class="pill-switch">
-          <button :class="{ active: !cpuUnlocked }" @click="cpuUnlocked && $emit('toggle-cpu-unlock')">
-            <Lock :size="11" />
-            <span>120W</span>
-          </button>
-          <button class="danger" :class="{ active: cpuUnlocked }" @click="!cpuUnlocked && $emit('toggle-cpu-unlock')">
-            <Unlock :size="11" />
-            <span>140W</span>
-          </button>
+  <ModalFrame label="自定义性能调校" @close="emit('close')">
+    <section class="dialog-surface custom-panel">
+      <header>
+        <strong><SlidersHorizontal :size="19" />自定义性能调校</strong>
+        <button class="close-btn" title="关闭并保留草稿" @click="emit('close')"><X :size="16" /></button>
+      </header>
+      <div class="editor-scroll">
+        <div class="presets">
+          <select v-model="selected" aria-label="选择预设" class="glass-input" @change="loadSelected">
+            <option value="" disabled>我的预设</option><option v-for="item in presets" :key="item.name">{{ item.name }}</option>
+          </select>
+          <button v-if="selected" class="text-btn" @click="loadSelected">重新载入</button>
+          <button v-if="selected" class="close-btn" title="删除选中的预设" @click="updatePresets(true)"><Trash2 :size="15" /></button>
+          <input v-if="saving" v-model="presetName" maxlength="24" class="glass-input" placeholder="预设名称" aria-label="预设名称" @keyup.enter="!validation && updatePresets(false)" />
+          <button class="btn btn-secondary btn-sm" :disabled="!!validation" @click="saving ? updatePresets(false) : saving = true"><Save :size="14" />{{ saving ? '保存' : '另存预设' }}</button>
+          <button class="text-btn" @click="restore(defaultTuningConfig()); selected = ''">恢复默认</button>
         </div>
-        <button class="btn btn-secondary btn-sm" @click="handleRestore">
-          <Undo2 :size="12" />
-          <span>默认</span>
-        </button>
-        <button class="btn btn-primary btn-sm" :disabled="busy || !!validation" @click="handleApply">
-          <Check :size="12" />
-          <span>{{ tuningDirty ? '应用 *' : '应用' }}</span>
-        </button>
-      </div>
-    </div>
-
-    <p v-if="validation" class="val-msg status-err">{{ validation }}</p>
-    <p v-else-if="restoredHint && tuningDirty" class="val-msg status-accent">已重置为默认参数，需点击应用生效</p>
-
-    <div class="tuning-grid">
-      <div class="tuning-col">
-        <div class="col-title">CPU 功耗</div>
-        <label class="slider-item" :class="{ alert: cpuUnlocked }">
-          <div class="slider-top">
-            <span>SPL 持续</span>
-            <div class="num-wrap">
-              <input type="number" min="35" :max="cpuMaxPl1" v-model.number="tuning.cpu_pl1" @input="handleEdit" />
-              <em>W</em>
-            </div>
-          </div>
-          <input type="range" min="35" :max="cpuMaxPl1" v-model.number="tuning.cpu_pl1" class="glass-range" @input="handleEdit" />
-        </label>
-
-        <label class="slider-item" :class="{ alert: cpuUnlocked }">
-          <div class="slider-top">
-            <span>sPPT 短时</span>
-            <div class="num-wrap">
-              <input type="number" min="35" :max="cpuMaxPl2" v-model.number="tuning.cpu_pl2" @input="handleEdit" />
-              <em>W</em>
-            </div>
-          </div>
-          <input type="range" min="35" :max="cpuMaxPl2" v-model.number="tuning.cpu_pl2" class="glass-range" @input="handleEdit" />
-        </label>
-
-        <label class="slider-item">
-          <div class="slider-top">
-            <span>fPPT 峰值</span>
-            <div class="num-wrap">
-              <input type="number" min="35" max="215" v-model.number="tuning.cpu_pl4" @input="handleEdit" />
-              <em>W</em>
-            </div>
-          </div>
-          <input type="range" min="35" max="215" v-model.number="tuning.cpu_pl4" class="glass-range" @input="handleEdit" />
-        </label>
-      </div>
-
-      <div class="tuning-col">
-        <div class="col-title">GPU 偏移</div>
-        <label class="slider-item">
-          <div class="slider-top">
-            <span>核心频率</span>
-            <div class="num-wrap">
-              <input type="number" min="-500" max="500" step="1" v-model.number="tuning.gpu_core_offset" @input="handleEdit" />
-              <em>MHz</em>
-            </div>
-          </div>
-          <input type="range" min="-500" max="500" step="5" v-model.number="tuning.gpu_core_offset" class="glass-range" @input="handleEdit" />
-        </label>
-
-        <label class="slider-item">
-          <div class="slider-top">
-            <span>显存频率</span>
-            <div class="num-wrap">
-              <input type="number" min="-1000" max="1500" step="1" v-model.number="tuning.gpu_mem_offset" @input="handleEdit" />
-              <em>MHz</em>
-            </div>
-          </div>
-          <input type="range" min="-1000" max="1500" step="25" v-model.number="tuning.gpu_mem_offset" class="glass-range" @input="handleEdit" />
-        </label>
-
-        <label class="slider-item">
-          <div class="slider-top">
-            <span>Dynamic Boost</span>
-            <div class="num-wrap">
-              <input type="number" min="0" max="25" v-model.number="tuning.gpu_dynamic_boost" @input="handleEdit" />
-              <em>W</em>
-            </div>
-          </div>
-          <input type="range" min="0" max="25" step="1" v-model.number="tuning.gpu_dynamic_boost" class="glass-range" @input="handleEdit" />
-        </label>
-      </div>
-
-      <div class="tuning-col tuning-fan-col">
-        <div class="col-title">自定义风扇转速</div>
-        <div class="fan-grid">
-          <label class="slider-item">
-            <div class="slider-top">
-              <span>左风扇 (CPU)</span>
-              <div class="num-wrap">
-                <input type="number" min="20" max="100" step="1" v-model.number="tuning.fan_left_duty" @input="handleEdit" />
-                <em>%</em>
+        <p v-if="error" class="status-err">{{ error }}</p>
+        <div class="editor-grid">
+          <section v-for="group in groups" :key="group.title" class="subpanel">
+            <div class="card-head">
+              <strong><component :is="group.icon" :size="17" />{{ group.title }}</strong>
+              <div v-if="group.icon === Cpu" class="pill-switch">
+                <button v-for="(name,i) in ['120 W','140 W']" :key="name" :aria-pressed="unlocked === !!i" :class="{active: unlocked === !!i, danger: i}" @click="setUnlock(!!i)">{{ name }}</button>
               </div>
             </div>
-            <input type="range" min="20" max="100" step="1" v-model.number="tuning.fan_left_duty" class="glass-range" @input="handleEdit" />
-          </label>
-
-          <label class="slider-item">
-            <div class="slider-top">
-              <span>右风扇 (GPU)</span>
-              <div class="num-wrap">
-                <input type="number" min="20" max="100" step="1" v-model.number="tuning.fan_right_duty" @input="handleEdit" />
-                <em>%</em>
+            <div v-for="item in group.items" :key="item.key" class="slider-item">
+              <div class="slider-top">
+                <span>{{ item.label }}</span>
+                <button v-if="changed.includes(item.key)" class="text-btn" title="恢复已应用值" @click="tuning[item.key] = applied[item.key]">
+                  <RotateCcw :size="12" />{{ applied[item.key] }}
+                </button>
+                <input type="number" v-model.number="tuning[item.key]" :aria-label="item.label" :min="item.min" :max="item.max" />{{ item.unit }}
               </div>
+              <input type="range" class="glass-range" v-model.number="tuning[item.key]" :aria-label="item.label + '调节'" :min="item.min" :max="item.max"
+                :style="{ '--fill': Math.max(0, Math.min(100, (tuning[item.key] - item.min) / (item.max - item.min) * 100)) + '%' }" />
+              <div class="scale"><span>{{ item.min }}</span><span>{{ item.max }}</span></div>
             </div>
-            <input type="range" min="20" max="100" step="1" v-model.number="tuning.fan_right_duty" class="glass-range" @input="handleEdit" />
-          </label>
+          </section>
+          <section class="subpanel fans">
+            <div class="card-head"><strong><Fan :size="17" />风扇上限与曲线</strong><span class="muted">从左到右为第 1 至 10 阶 · 单位 %</span></div>
+            <div class="editor-grid">
+              <FanEditor label="左风扇 · CPU" :duty="tuning.fan_left_duty" :curve="tuning.fan_left_curve" :original="applied.fan_left_duty" :original-curve="applied.fan_left_curve" @edit="(n,c) => setFan('left',n,c)" />
+              <FanEditor label="右风扇 · GPU" :duty="tuning.fan_right_duty" :curve="tuning.fan_right_curve" :original="applied.fan_right_duty" :original-curve="applied.fan_right_curve" @edit="(n,c) => setFan('right',n,c)" />
+            </div>
+          </section>
         </div>
       </div>
-    </div>
-  </section>
+      <footer>
+        <div aria-live="polite"><p :class="{ 'status-err': validation }">{{ !synced ? '等待重新连接' : validation || (changed.length ? changed.length + ' 项修改待应用' : '参数已同步') }}</p>
+          <p v-if="info" class="status-warn">{{ info }}</p></div>
+        <button class="btn btn-secondary" :disabled="!changed.length || applying" @click="restore(applied); selected = ''">放弃更改</button>
+        <button class="btn btn-primary" :disabled="busy || !!validation" @click="emit('apply')">{{ applying ? '正在应用…' : currentMode === 3 ? '应用参数' : '应用并切入自定义' }}</button>
+      </footer>
+    </section>
+  </ModalFrame>
 </template>
 
 <style scoped>
-.custom-panel {
-  border-color: var(--custom-border);
-  box-shadow: 0 6px 22px var(--custom-glow);
-  animation: fade-in 0.2s ease;
-}
-
-.title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.white-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--custom-accent);
-  box-shadow: 0 0 8px var(--custom-border);
-}
-
-.head-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.val-msg {
-  margin-bottom: 10px;
-  font-size: 12px;
-}
-
-.tuning-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 14px;
-}
-
-.tuning-col {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.col-title {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  padding-left: 2px;
-}
-
-.slider-item {
-  padding: 9px 12px;
-  border-radius: var(--radius-sm);
-  background: var(--glass-sub-bg);
-  border: 1px solid var(--glass-divider);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.slider-item.alert {
-  border-color: rgba(248, 113, 113, 0.4);
-}
-
-.slider-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.num-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 1px 7px;
-  border-radius: 5px;
-  background: var(--glass-input-bg);
-  border: 1px solid var(--glass-border);
-}
-
-.num-wrap input {
-  width: 46px;
-  border: 0;
-  background: transparent;
-  outline: none;
-  text-align: right;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  font-family: var(--font-sans);
-}
-
-.num-wrap em {
-  font-style: normal;
-  font-size: 10.5px;
-  color: var(--text-muted);
-}
-
-.tuning-fan-col {
-  grid-column: 1 / -1;
-}
-
-.fan-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 14px;
-}
-
-@media (max-width: 880px) {
-  .tuning-grid,
-  .fan-grid {
-    grid-template-columns: 1fr;
-  }
-}
+.custom-panel { display: flex; flex-direction: column; width: min(1040px, 96vw); max-height: 94vh; border-radius: 20px; overflow: hidden; }
+header, footer, .presets, .slider-top, header strong { display: flex; align-items: center; gap: 10px; }
+header, footer { padding: 14px 22px; justify-content: space-between; }
+header { border-bottom: 1px solid var(--glass-divider); font-size: 17px; }
+footer { border-top: 1px solid var(--glass-divider); font-size: 13px; }
+footer > div { margin-right: auto; }
+.editor-scroll { overflow: auto; padding: 14px 22px; }
+.presets { margin-bottom: 14px; flex-wrap: wrap; }
+.presets .glass-input { width: 165px; }
+.presets .text-btn { margin-left: auto; }
+.editor-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: var(--gap); }
+.subpanel { background: var(--glass-sub-bg); border: 1px solid var(--glass-divider); padding: 14px 18px; border-radius: 13px; }
+.card-head { min-height: 32px; margin-bottom: 8px; }
+.card-head strong { font-size: 14px; }
+.slider-item { display: grid; gap: 5px; }
+.slider-item + .slider-item { margin-top: 7px; }
+.slider-top { font-size: 12px; gap: 6px; }
+.slider-top span { margin-right: auto; }
+.slider-top input { width: 69px; text-align: right; background: var(--glass-input-bg); padding: 3px 5px; border-radius: 6px; border: 1px solid var(--glass-border); }
+.scale { font-size: 11px; color: var(--text-muted); display: flex; justify-content: space-between; }
+.fans { grid-column: 1 / -1; }
+.fans .editor-grid { gap: 36px; }
+@media (max-width: 850px) { .fans .editor-grid { grid-template-columns: 1fr; gap: 20px; } }
+@media (max-width: 720px) { .editor-grid { grid-template-columns: 1fr; } }
 </style>

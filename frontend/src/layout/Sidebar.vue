@@ -1,70 +1,35 @@
 <!-- Author: Aut520 <aut@autkc.com> | https://github.com/Aut520/rmechrevo | GPL-3.0 -->
 <script setup lang="ts">
-import { RefreshCw, Palette } from 'lucide-vue-next'
+import { ref } from 'vue'
+import { History, PanelLeft, Settings2, Shuffle } from 'lucide-vue-next'
 import { tabs } from '../constants'
 import { useAppearance } from '../composables/useAppearance'
-import type { Tab, SystemInfo } from '../types'
+import type { Tab } from '../types'
 
-defineProps<{
-  active: Tab
-  connected: boolean
-  systemInfo: SystemInfo
-}>()
-
-defineEmits<{
-  (e: 'select', tab: Tab): void
-  (e: 'open-settings'): void
-}>()
-
+defineProps<{ active: Tab; product: string; status: string; connected: boolean }>()
+defineEmits<{ select: [tab: Tab]; 'open-settings': []; history: [] }>()
 const { appearance, refreshRandomWallpaper } = useAppearance()
+const collapsed = ref(false)
 </script>
 
 <template>
-  <aside class="sidebar">
-    <div class="sidebar-brand" data-tauri-drag-region>
-      <span class="brand-badge">RMECHREVO</span>
-      <span class="brand-sub" :title="systemInfo.product_name" data-tauri-drag-region>
-        {{ systemInfo.product_name || 'Linux 硬件控制中心' }}
-      </span>
+  <aside class="sidebar" :class="{ collapsed }">
+    <div class="brand" data-tauri-drag-region>
+      <img src="/icon.svg" width="36" height="36" alt="" />
+      <div><strong>RMechrevo</strong><span :title="product">{{ product }}</span></div>
     </div>
-
-    <nav class="nav-list" aria-label="主导航">
-      <button
-        v-for="tab in tabs"
-        :key="tab.id"
-        class="nav-item"
-        :class="{ active: active === tab.id }"
-        @click="$emit('select', tab.id)"
-      >
-        <component :is="tab.icon" :size="16" class="nav-icon" />
-        <span>{{ tab.name }}</span>
+    <nav aria-label="主导航">
+      <button v-for="tab in tabs" :key="tab.id" class="nav-item" :title="tab.name" :aria-label="tab.name"
+        :aria-current="active === tab.id ? 'page' : undefined" :class="{ active: active === tab.id }" @click="$emit('select', tab.id)">
+        <component :is="tab.icon" :size="18" /><span>{{ tab.name }}</span>
       </button>
     </nav>
-
     <div class="sidebar-foot">
-      <div class="daemon-state" :class="{ online: connected }">
-        <span class="state-dot" />
-        <span>{{ connected ? '守护服务在线' : '连接守护中' }}</span>
-      </div>
-
-      <div class="foot-tools">
-        <button
-          v-if="appearance.bgMode === 'api'"
-          class="tool-btn"
-          title="换一张随机壁纸"
-          aria-label="换一张随机壁纸"
-          @click="refreshRandomWallpaper"
-        >
-          <RefreshCw :size="15" />
-        </button>
-        <button
-          class="tool-btn"
-          title="外观与壁纸设置"
-          aria-label="外观与壁纸设置"
-          @click="$emit('open-settings')"
-        >
-          <Palette :size="15" />
-        </button>
+      <button v-if="appearance.bgMode === 'api'" class="nav-item" title="换一张壁纸" @click="refreshRandomWallpaper"><Shuffle :size="17" /><span>换一张壁纸</span></button>
+      <button class="nav-item" title="操作记录" @click="$emit('history')"><History :size="17" /><span>操作记录</span></button>
+      <button class="nav-item" title="外观与设置" @click="$emit('open-settings')"><Settings2 :size="17" /><span>外观与设置</span></button>
+      <div class="daemon-state" :title="status" :class="{ online: connected }"><i /><span>{{ status }}</span>
+        <button class="collapse-button" :aria-label="collapsed ? '展开侧栏' : '收起侧栏'" @click="collapsed = !collapsed"><PanelLeft :size="16" /></button>
       </div>
     </div>
   </aside>
@@ -72,142 +37,44 @@ const { appearance, refreshRandomWallpaper } = useAppearance()
 
 <style scoped>
 .sidebar {
-  width: max-content;
-  min-width: 136px;
-  max-width: 162px;
-  flex-shrink: 0;
-  height: 100%;
-  padding: 16px 10px 14px;
+  flex: none;
+  width: clamp(170px, 15vw, 202px);
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  padding: 20px 12px 12px;
+  gap: 24px;
   background: var(--glass-sidebar-bg);
+  border-right: 1px solid var(--glass-divider);
   backdrop-filter: blur(var(--glass-blur)) saturate(135%);
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(135%);
-  border-right: 1px solid var(--glass-divider);
+  overflow: auto;
 }
-
-.sidebar-brand {
-  padding: 2px 4px 4px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
+.brand, .daemon-state, .nav-item { display: flex; align-items: center; gap: 10px; }
+.brand { padding: 0 5px; }
+.brand img { flex: none; }
+.brand div { min-width: 0; }
+.brand strong { font-size: 16px; letter-spacing: -.4px; }
+.brand span { display: block; font-size: 11px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+nav, .sidebar-foot { display: grid; gap: 6px; }
+.sidebar-foot { margin-top: auto; gap: 2px; }
+.nav-item { height: 44px; padding: 0 14px; font-size: 14px; color: var(--text-secondary); border-radius: 11px; white-space: nowrap; }
+.sidebar-foot .nav-item { font-size: 13px; height: 36px; }
+.nav-item:hover, .collapse-button:hover { color: var(--text-primary); background: var(--pill-hover); }
+.nav-item.active { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-border); color: var(--accent); font-weight: 700; }
+.daemon-state { padding: 12px 6px 0; border-top: 1px solid var(--glass-divider); margin-top: 12px; color: var(--text-secondary); font-size: 12px; gap: 7px; }
+.daemon-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--color-warning); flex: none; }
+.online i { background: var(--color-success); box-shadow: 0 0 9px var(--color-success); }
+.collapse-button { padding: 5px; border-radius: 6px; margin-left: auto; }
+.collapsed { width: 68px; padding-inline: 10px; }
+.collapsed :is(.brand div, span) { display: none; }
+.collapsed :is(.nav-item,.brand) { justify-content: center; padding: 0; }
+@media (max-width: 1010px) {
+  .sidebar { width: 66px; padding-inline: 10px; }
+  .sidebar :is(.brand div,span,.collapse-button) { display: none; }
+  .sidebar :is(.nav-item,.brand,.daemon-state) { justify-content: center; padding-inline: 0; }
 }
-
-.brand-badge {
-  background: var(--accent-gradient);
-  color: #ffffff;
-  font-size: 10.5px;
-  font-weight: 800;
-  letter-spacing: 0.1em;
-  padding: 3px 9px;
-  border-radius: 6px;
-  box-shadow: 0 2px 10px var(--accent-glow);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-}
-
-.brand-sub {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 122px;
-}
-
-.nav-list {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.nav-item {
-  height: 38px;
-  padding: 0 11px;
-  border-radius: var(--radius-md);
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  font-size: 13px;
-  white-space: nowrap;
-  color: var(--text-secondary);
-  border: 1px solid transparent;
-}
-
-.nav-item:hover {
-  background: var(--pill-hover);
-  color: var(--text-primary);
-}
-
-.nav-item.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--text-primary);
-  box-shadow: 0 4px 12px var(--accent-glow);
-}
-
-.nav-item.active .nav-icon {
-  color: var(--accent);
-}
-
-.sidebar-foot {
-  padding-top: 12px;
-  border-top: 1px solid var(--glass-divider);
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.daemon-state {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 0 4px;
-  font-size: 11.5px;
-  white-space: nowrap;
-  color: var(--text-muted);
-}
-
-.state-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: var(--color-warning);
-}
-
-.daemon-state.online {
-  color: var(--text-secondary);
-}
-
-.daemon-state.online .state-dot {
-  background: var(--color-success);
-  box-shadow: 0 0 8px var(--color-success);
-}
-
-.foot-tools {
-  display: flex;
-  gap: 6px;
-}
-
-.tool-btn {
-  flex: 1;
-  height: 32px;
-  padding: 0;
-  border-radius: var(--radius-sm);
-  background: var(--glass-sub-bg);
-  border: 1px solid var(--glass-border);
-  color: var(--text-secondary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.tool-btn:hover {
-  background: var(--pill-hover);
-  border-color: var(--glass-border-hover);
-  color: var(--text-primary);
+@media (max-height: 550px) {
+  .sidebar { gap: 12px; padding-block: 10px; }
+  .nav-item { height: 37px; }
 }
 </style>
