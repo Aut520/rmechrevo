@@ -25,7 +25,7 @@ defineEmits<{
       <button class="win-btn" title="最大化" @click.stop="$emit('window-action', 'toggle_maximize')">
         <Square :size="11" />
       </button>
-      <button class="win-btn close" title="隐藏到托盘" @click.stop="$emit('window-action', 'hide_window')">
+      <button class="win-btn close" title="托盘可用时隐藏，不可用时退出" @click.stop="$emit('window-action', 'hide_window')">
         <X :size="15" />
       </button>
     </div>

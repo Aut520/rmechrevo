@@ -18,10 +18,32 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 
+const HIDDEN_TRAY_RETRIES: usize = 10;
+const HIDDEN_TRAY_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const TRAY_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+
 fn send_ipc_command(sender: &SyncSender<IpcCommand>, cmd: IpcCommand, source: &str) {
     if let Err(e) = sender.try_send(cmd) {
         crate::log_error!("[IPC 发送失败] 来源={}: {}", source, e);
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseDisposition {
+    HideToTray,
+    CloseApplication,
+}
+
+fn close_disposition(tray_available: bool) -> CloseDisposition {
+    if tray_available {
+        CloseDisposition::HideToTray
+    } else {
+        CloseDisposition::CloseApplication
+    }
+}
+
+fn should_show_main_window(hidden_start: bool, tray_available: bool) -> bool {
+    !hidden_start || !tray_available
 }
 
 const RGB_PRESETS: &[(u8, u8, u8)] = &[
@@ -279,10 +301,9 @@ fn send_command(
 #[tauri::command]
 fn hide_window(app_handle: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app_handle.get_webview_window("main") {
-        if app_handle.tray_by_id("RMechrevo").is_some() {
-            window.hide().map_err(|e| e.to_string())?;
-        } else {
-            window.minimize().map_err(|e| e.to_string())?;
+        match close_disposition(app_handle.tray_by_id("RMechrevo").is_some()) {
+            CloseDisposition::HideToTray => window.hide().map_err(|e| e.to_string())?,
+            CloseDisposition::CloseApplication => app_handle.exit(0),
         }
     }
     Ok(())
@@ -390,11 +411,11 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                if window.app_handle().tray_by_id("RMechrevo").is_some() {
+                if close_disposition(window.app_handle().tray_by_id("RMechrevo").is_some())
+                    == CloseDisposition::HideToTray
+                {
+                    api.prevent_close();
                     let _ = window.hide();
-                } else {
-                    let _ = window.minimize();
                 }
             }
         })
@@ -462,86 +483,132 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
             let tray_handles_for_ipc = tray_handles.clone();
 
             tray_handles.sync_mode(&app_handle, None);
-            let tx_tray = cmd_tx.clone();
-            let tx_tray_click = cmd_tx.clone();
-            let fan_boost_tray = Arc::clone(&fan_boost);
-            let is_connected_tray = Arc::clone(&is_connected);
-            let shutdown_ack_tray = Arc::clone(&shutdown_ack);
-            let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
-                .ok()
-                .or_else(|| app.default_window_icon().cloned());
-            let mut tray_builder = TrayIconBuilder::with_id("RMechrevo")
-                .menu(&menu)
-                .title("RMechrevo")
-                .show_menu_on_left_click(false);
-            if let Some(icon) = tray_icon {
-                tray_builder = tray_builder.icon(icon);
-            }
-            let tray = tray_builder
-                .on_menu_event(move |app, event| {
-                    let id = event.id.as_ref();
-                    if matches!(id, "rage" | "bal" | "off" | "custom" | "fan")
-                        && !is_connected_tray.load(Ordering::SeqCst)
-                    {
-                        return;
-                    }
-                    match id {
-                        "show" => {
+            let hidden_start = std::env::args().any(|arg| arg == "--hidden");
+            let build_tray = {
+                let app_handle = app_handle.clone();
+                let cmd_tx = cmd_tx.clone();
+                let fan_boost = Arc::clone(&fan_boost);
+                let is_connected = Arc::clone(&is_connected);
+                let shutdown_ack = Arc::clone(&shutdown_ack);
+                move || {
+                let tx_tray = cmd_tx.clone();
+                let tx_tray_click = cmd_tx.clone();
+                let fan_boost_tray = Arc::clone(&fan_boost);
+                let is_connected_tray = Arc::clone(&is_connected);
+                let shutdown_ack_tray = Arc::clone(&shutdown_ack);
+                let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
+                    .ok()
+                    .or_else(|| app_handle.default_window_icon().cloned());
+                let mut tray_builder = TrayIconBuilder::with_id("RMechrevo")
+                    .menu(&menu)
+                    .title("RMechrevo")
+                    .show_menu_on_left_click(false);
+                if let Some(icon) = tray_icon {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                tray_builder
+                    .on_menu_event(move |app, event| {
+                        let id = event.id.as_ref();
+                        if matches!(id, "rage" | "bal" | "off" | "custom" | "fan")
+                            && !is_connected_tray.load(Ordering::SeqCst)
+                        {
+                            return;
+                        }
+                        match id {
+                            "show" => {
+                                if let Some(window) = app.get_webview_window("main") {
+                                    let _ = window.show();
+                                    let _ = window.set_focus();
+                                    send_ipc_command(&tx_tray, IpcCommand::GetStatus, "tray:show");
+                                }
+                            }
+                            "rage" => {
+                                send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 0 }, "tray:rage");
+                            }
+                            "bal" => {
+                                send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 1 }, "tray:bal");
+                            }
+                            "off" => {
+                                send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 2 }, "tray:off");
+                            }
+                            "custom" => {
+                                send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 3 }, "tray:custom");
+                            }
+                            "fan" => {
+                                let cur = fan_boost_tray.load(Ordering::SeqCst);
+                                send_ipc_command(&tx_tray, IpcCommand::SetFanBoost { enabled: !cur }, "tray:fan");
+                            }
+                            "quit_ui" => {
+                                app.exit(0);
+                            }
+                            "quit_restore" => {
+                                crate::log_debug!("[托盘] 用户点击还原硬件并停止服务...");
+                                let tx = tx_tray.clone();
+                                let conn = Arc::clone(&is_connected_tray);
+                                let ack = Arc::clone(&shutdown_ack_tray);
+                                thread::spawn(move || {
+                                    request_daemon_shutdown_and_exit(&tx, &conn, &ack);
+                                });
+                            }
+                            _ => {}
+                        }
+                    })
+                    .on_tray_icon_event(move |tray, event| {
+                        if let TrayIconEvent::Click { .. } = event {
+                            let app = tray.app_handle();
                             if let Some(window) = app.get_webview_window("main") {
                                 let _ = window.show();
                                 let _ = window.set_focus();
-                                send_ipc_command(&tx_tray, IpcCommand::GetStatus, "tray:show");
+                                send_ipc_command(&tx_tray_click, IpcCommand::GetStatus, "tray:click");
                             }
                         }
-                        "rage" => {
-                            send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 0 }, "tray:rage");
-                        }
-                        "bal" => {
-                            send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 1 }, "tray:bal");
-                        }
-                        "off" => {
-                            send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 2 }, "tray:off");
-                        }
-                        "custom" => {
-                            send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 3 }, "tray:custom");
-                        }
-                        "fan" => {
-                            let cur = fan_boost_tray.load(Ordering::SeqCst);
-                            send_ipc_command(&tx_tray, IpcCommand::SetFanBoost { enabled: !cur }, "tray:fan");
-                        }
-                        "quit_ui" => {
-                            app.exit(0);
-                        }
-                        "quit_restore" => {
-                            crate::log_debug!("[托盘] 用户点击还原硬件并停止服务...");
-                            let tx = tx_tray.clone();
-                            let conn = Arc::clone(&is_connected_tray);
-                            let ack = Arc::clone(&shutdown_ack_tray);
-                            thread::spawn(move || {
-                                request_daemon_shutdown_and_exit(&tx, &conn, &ack);
-                            });
-                        }
-                        _ => {}
-                    }
-                })
-                .on_tray_icon_event(move |tray, event| {
-                    if let TrayIconEvent::Click { .. } = event {
-                        let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                            send_ipc_command(&tx_tray_click, IpcCommand::GetStatus, "tray:click");
-                        }
-                    }
-                })
-                .build(app);
-            if let Err(error) = &tray {
-                crate::log_error!("[GUI] 托盘暂不可用，已打开控制中心窗口: {}", error);
-            }
-            if tray.is_err() || !std::env::args().any(|arg| arg == "--hidden") {
+                    })
+                    .build(&app_handle)
+                }
+            };
+            let tray = build_tray();
+            if !hidden_start {
                 if let Some(window) = app.get_webview_window("main") {
                     window.show()?;
                 }
+            }
+            if let Err(error) = tray {
+                crate::log_info!("[GUI] 等待桌面托盘服务，将在后台重试: {}", error);
+                let app_retry = app_handle.clone();
+                thread::spawn(move || {
+                    for attempt in 1usize.. {
+                        thread::sleep(if attempt <= HIDDEN_TRAY_RETRIES {
+                            HIDDEN_TRAY_RETRY_INTERVAL
+                        } else {
+                            TRAY_RECOVERY_INTERVAL
+                        });
+                        let (tx, rx) = sync_channel(1);
+                        let build = build_tray.clone();
+                        let handle = app_retry.clone();
+                        if app_retry.run_on_main_thread(move || {
+                            let result = build();
+                            if result.is_ok() {
+                                crate::log_info!("[GUI] 托盘在第 {} 次重试后就绪", attempt);
+                            } else if attempt == HIDDEN_TRAY_RETRIES
+                                && should_show_main_window(hidden_start, false)
+                            {
+                                if hidden_start {
+                                    if let Some(window) = handle.get_webview_window("main") {
+                                        if let Err(error) = window.show() {
+                                            crate::log_error!("[GUI] 显示托盘故障窗口失败: {}", error);
+                                        }
+                                    }
+                                }
+                                crate::log_error!("[GUI] 托盘仍不可用，保留窗口入口并继续后台重试: {:?}", result.err());
+                                let _ = tx.send(false);
+                                return;
+                            }
+                            let _ = tx.send(result.is_ok());
+                        }).is_err() || rx.recv().unwrap_or(true) {
+                            break;
+                        }
+                    }
+                });
             }
 
             let cmd_rx_clone = Arc::clone(&cmd_rx);
@@ -702,4 +769,23 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
         .run(tauri::generate_context!())?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod startup_tray_tests {
+    use super::{close_disposition, should_show_main_window, CloseDisposition};
+
+    #[test]
+    fn close_without_a_tray_exits_instead_of_minimizing() {
+        assert_eq!(close_disposition(false), CloseDisposition::CloseApplication);
+        assert_eq!(close_disposition(true), CloseDisposition::HideToTray);
+    }
+
+    #[test]
+    fn hidden_startup_only_stays_hidden_when_tray_is_ready() {
+        assert!(!should_show_main_window(true, true));
+        assert!(should_show_main_window(true, false));
+        assert!(should_show_main_window(false, true));
+        assert!(should_show_main_window(false, false));
+    }
 }

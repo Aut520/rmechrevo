@@ -20,15 +20,18 @@ export function useAutomation(report: (message: string) => void) {
   let restoreMode = -1
   let checking = false
   let checkedAt = 0
+  let applying = false
+  let retryAt = 0
   watch(rules, value => {
     checkedAt = 0
+    retryAt = 0
     lastTrigger = ''
     try { localStorage.setItem(key, JSON.stringify(value)) }
     catch { report('自动切换规则保存失败') }
   })
 
-  async function evaluate(ac: boolean | null, mode: number, blocked: () => boolean, apply: (mode: number) => void) {
-    if (checking || blocked() || mode < 0) return
+  async function evaluate(ac: boolean | null, mode: number, blocked: () => boolean, apply: (mode: number) => Promise<boolean>) {
+    if (checking || applying || Date.now() < retryAt || blocked() || mode < 0) return
     const current = rules.value
     const { programs, plugged, unplugged } = current
     if (!programs.length && plugged < 0 && unplugged < 0 && !program.value) return
@@ -49,12 +52,27 @@ export function useAutomation(report: (message: string) => void) {
     const source = ac === null ? 'unknown' : ac ? 'ac' : 'dc'
     const trigger = rule ? 'app:' + rule.name : source
     if (lastTrigger === trigger) return
-    lastTrigger = trigger
-    if (rule && !program.value) restoreMode = mode
+    const nextRestoreMode = rule && !program.value ? mode : restoreMode
     let target = rule?.mode ?? (ac === null ? -1 : ac ? plugged : unplugged)
     if (!rule && program.value && target < 0) target = restoreMode
+    if (Number.isInteger(target) && target >= 0 && target <= 3 && target !== mode) {
+      applying = true
+      try {
+        if (!await apply(target)) {
+          retryAt = Date.now() + 3000
+          return
+        }
+      } catch (err) {
+        retryAt = Date.now() + 3000
+        report('自动切换失败，' + err)
+        return
+      } finally { applying = false }
+      if (current !== rules.value) return
+    }
+    retryAt = 0
+    restoreMode = nextRestoreMode
+    lastTrigger = trigger
     program.value = rule?.name || ''
-    if (Number.isInteger(target) && target >= 0 && target <= 3 && target !== mode) apply(target)
   }
   return { rules, program, evaluate }
 }

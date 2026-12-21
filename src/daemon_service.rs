@@ -304,6 +304,9 @@ fn apply_mode_transition(
 ) -> Result<(String, String), String> {
     let old_mode = *state.current_mode.lock().unwrap();
     let was_custom = *state.custom_mode_enabled.lock().unwrap() || old_mode == PerformanceMode::Custom;
+    let was_silent_turbo = !was_custom
+        && old_mode == PerformanceMode::Rage
+        && *state.turbo_sub_mode.lock().unwrap() == 0;
     let old_tuning = state.custom_tuning.lock().unwrap().clone();
     let target_is_custom = target_mode == PerformanceMode::Custom;
     let active_tuning = new_tuning.clone().unwrap_or_else(|| old_tuning.clone());
@@ -329,6 +332,11 @@ fn apply_mode_transition(
                     if let Err(re) = profile_mgr.apply_mode(old_mode) {
                         crate::log_error!("[性能模式] 回滚原性能模式失败: {}", re);
                     }
+                    if was_silent_turbo {
+                        if let Err(re) = tuning_mgr.set_silent_turbo(true) {
+                            crate::log_error!("[性能模式] 回滚静音狂暴状态失败: {}", re);
+                        }
+                    }
                 }
                 return Err(e);
             }
@@ -337,10 +345,13 @@ fn apply_mode_transition(
         if was_custom {
             tuning_mgr.enable_custom_mode(false)?;
         }
-        if target_mode != PerformanceMode::Rage {
-            tuning_mgr.set_silent_turbo(false)?;
+        let res = if target_mode != PerformanceMode::Rage {
+            tuning_mgr.set_silent_turbo(false)
+        } else {
+            Ok(())
         }
-        match profile_mgr.apply_mode(target_mode) {
+        .and_then(|_| profile_mgr.apply_mode(target_mode));
+        match res {
             Ok(m_msg) => (m_msg, String::new()),
             Err(e) => {
                 if was_custom {

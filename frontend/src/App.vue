@@ -48,7 +48,6 @@ const samples = ref<Sample[]>([])
 const hasBattery = computed(() => batteryInfo.charge_full_mah > 0 || batteryInfo.capacity > 0 || batteryInfo.voltage > 0)
 const linkState = computed(() => online.value ? (synced.value ? '守护服务在线' : '同步设备中') : '离线 · 自动重连中')
 const activeTitle = computed(() => tabs.find(tab => tab.id === active.value)!.name)
-const currentTitle = computed(() => modes.find(mode => mode.id === currentMode.value)?.name)
 const tuning = ref(defaultTuningConfig())
 const applied = ref(defaultTuningConfig())
 const dirty = computed(() => differences(tuning.value, applied.value).length > 0)
@@ -324,8 +323,12 @@ function onTelemetry(p: Telemetry & { battery?: BatteryInfo | null }) {
   }
   const blocked = () => busy.value || !!confirmation.value || overlay.value === 'tuning' || dirty.value
   evaluate(battery?.is_ac_online ?? null, currentMode.value, blocked, mode => {
-    command('SetMode', { mode }).then(ok => {
-      if (ok) notify('已自动切换到' + currentTitle.value)
+    return command('SetMode', { mode }).then(ok => {
+      if (ok) {
+        const name = modes.find(item => item.id === mode)?.name
+        if (name) notify('已自动切换到' + name)
+      }
+      return ok
     })
   })
 }
