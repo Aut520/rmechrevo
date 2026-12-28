@@ -1,3 +1,7 @@
+// Author: Aut520 <aut@autkc.com>
+// Repository: https://github.com/Aut520/rmechrevo
+// License: GPL-3.0
+
 use crate::config::AppConfig;
 use crate::profile::{PerformanceMode, ProfileManager};
 use crate::tuning::{CustomTuningConfig, TuningManager};

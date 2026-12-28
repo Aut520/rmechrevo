@@ -1,3 +1,7 @@
+// Author: Aut520 <aut@autkc.com>
+// Repository: https://github.com/Aut520/rmechrevo
+// License: GPL-3.0
+
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
