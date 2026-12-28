@@ -31,6 +31,7 @@ export interface CustomTuningConfig {
 export interface BatteryInfo {
   capacity: number
   status: string
+  ac_known?: boolean
   is_ac_online: boolean
   voltage: number
   current_ma: number
@@ -70,36 +71,6 @@ export interface DriverStatus {
   hardware_info: SystemHardwareInfo
 }
 
-export interface AcpiPatchStatus {
-  dsdt_applied: boolean
-  ssdt_sound_applied: boolean
-  ssdt_sound_needed: boolean
-  ssdt_d3cold_applied: boolean
-  ssdt_d3cold_needed: boolean
-  active_in_kernel: boolean
-  hook_missing?: boolean
-  message: string
-}
-
-export interface HibernateStatus {
-  kernel_resume_configured: boolean
-  kernel_resume_param: string
-  swap_uuid: string
-  swap_device: string
-  swap_major_minor: string
-  sys_power_resume: string
-  nvidia_preserve_vram: boolean
-  nvidia_tmp_on_disk: boolean
-  nvidia_services_ready: boolean
-  swap_size_gb: number
-  ram_size_gb: number
-  swap_sufficient: boolean
-  zram_priority_conflict: boolean
-  dracut_resume_module: boolean
-  all_healthy: boolean
-  summary: string
-}
-
 export interface SystemInfo {
   product_name: string
   bios_version: string
@@ -136,7 +107,6 @@ export interface Sample extends Telemetry {
 export interface Automation {
   plugged: number
   unplugged: number
-  programs: { name: string; mode: number }[]
 }
 
 export interface RgbState {

@@ -71,11 +71,11 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: Aut520 <aut@autkc.com>
 Homepage: https://github.com/Aut520/rmechrevo
-Depends: libc6, libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1, librsvg2-2, systemd
+Depends: libc6, libwebkit2gtk-4.1-0, libgtk-3-0, librsvg2-2, systemd
 Installed-Size: ${INSTALLED_SIZE}
 Description: RMechrevo - Native Rust Linux Hardware Control Center
  Native Rust Linux hardware control center and privileged daemon for Uniwill (INOU0000) laptops.
- Supports performance profiles, custom power/fan tuning, single-zone RGB backlight, battery charge limits, GPU MUX, and S3/S4 sleep fixes.
+ Supports performance profiles, custom power/fan tuning, single-zone RGB backlight, battery charge limits, GPU MUX, and AC/battery profile switching.
 EOF
 
 cat << 'EOF' > "$PKG_DIR/DEBIAN/preinst"

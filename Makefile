@@ -17,8 +17,8 @@ all: build
 check-deps:
 	@pkg-config --exists webkit2gtk-4.1 gtk+-3.0 || { \
 		echo "缺少编译依赖：webkit2gtk-4.1 或 gtk+-3.0"; \
-		echo "Debian/Ubuntu: sudo apt update && sudo apt install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev"; \
-		echo "Arch Linux:    sudo pacman -S --needed webkit2gtk-4.1 gtk3 libayatana-appindicator librsvg pkgconf"; \
+		echo "Debian/Ubuntu: sudo apt update && sudo apt install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev"; \
+		echo "Arch Linux:    sudo pacman -S --needed webkit2gtk-4.1 gtk3 librsvg pkgconf"; \
 		exit 1; \
 	}
 
@@ -29,6 +29,7 @@ frontend:
 	@cd frontend && npm run build
 
 test: frontend
+	@node --test frontend/tests/control.test.mjs
 	@cargo test --locked --release --lib
 
 build: check-deps frontend
@@ -83,7 +84,7 @@ distclean: clean
 help:
 	@echo "rmechrevo 构建指令："
 	@echo "  make build                      编译前端与双二进制产物"
-	@echo "  make test                       运行前端构建校验与 Rust 单元测试"
+	@echo "  make test                       运行前端构建、回归测试与 Rust 单元测试"
 	@echo "  make deb [VERSION=x.y.z]        打包 Debian/Ubuntu .deb 到 dist/"
 	@echo "  make arch [VERSION=x.y.z]       打包 Arch Linux 测试版 .pkg.tar.zst 到 dist/"
 	@echo "  make packages                   同时生成 DEB 与 Arch 测试包"

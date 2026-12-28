@@ -228,42 +228,10 @@ impl DriverManager {
             || Path::new("/sys/bus/platform/drivers/uniwill").exists()
             || Path::new("/sys/module/uniwill_laptop").exists();
 
-        if let Ok(entries) = fs::read_dir("/dev/input") {
-            let mut hotkey_candidate = None;
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
-                    if file_name.starts_with("event") {
-                        let sysfs_name_path = format!(
-                            "/sys/class/input/{}/device/name",
-                            file_name
-                        );
-                        if let Ok(name) = fs::read_to_string(&sysfs_name_path) {
-                            let name_trim = name.trim();
-                            if name_trim.contains("Mouse") || name_trim.contains("Touchpad") {
-                                continue;
-                            }
-                            if name_trim.to_ascii_lowercase().contains("hotkey")
-                                || name_trim.contains("Uniwill WMI")
-                            {
-                                status.hotkey_ready = true;
-                                status.hotkey_device = Some(path.to_string_lossy().to_string());
-                                status.hotkey_name = Some(name_trim.to_string());
-                                break;
-                            } else if name_trim.contains("UNIW") || name_trim.contains("mech") {
-                                hotkey_candidate = Some((path.to_string_lossy().to_string(), name_trim.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-            if !status.hotkey_ready {
-                if let Some((dev, name)) = hotkey_candidate {
-                    status.hotkey_ready = true;
-                    status.hotkey_device = Some(dev);
-                    status.hotkey_name = Some(name);
-                }
-            }
+        if let crate::hotkeys::HotkeyStatus::Connected(path) = crate::hotkeys::HotkeyListener::detect_device() {
+            status.hotkey_ready = crate::hotkeys::HotkeyListener::running();
+            status.hotkey_device = Some(path.display().to_string());
+            status.hotkey_name = Some("Uniwill WMI hotkeys".into());
         }
 
         if status.acpi_call_loaded && status.uniwill_loaded && status.hotkey_ready {
@@ -314,7 +282,7 @@ impl DriverManager {
 
     fn install_acpi_call_package() -> Result<(), String> {
         let candidates: [(&str, &[&str]); 3] = [
-            ("apt-get", &["install", "-y", "acpi-call-dkms"]),
+            ("apt-get", &["install", "--no-remove", "-y", "acpi-call-dkms"]),
             ("pacman", &["-S", "--noconfirm", "acpi_call-dkms"]),
             ("dnf", &["install", "-y", "acpi_call"]),
         ];
@@ -375,6 +343,7 @@ mod tests {
     use super::DriverManager;
 
     #[test]
+    #[ignore = "requires live system drivers"]
     fn detect_cpu_and_status_safe() {
         let status = DriverManager::check_status();
         assert!(!status.hardware_info.cpu_model.is_empty());

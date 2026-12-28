@@ -2,7 +2,6 @@
 // Repository: https://github.com/Aut520/rmechrevo
 // License: GPL-3.0
 
-pub mod acpi_patches;
 pub mod battery;
 pub mod daemon_service;
 pub mod drivers;
@@ -18,5 +17,7 @@ pub mod sensors;
 pub mod switches;
 pub mod tuning;
 pub mod config;
-pub mod hibernate;
 pub mod logger;
+mod device;
+mod mode;
+mod tray;

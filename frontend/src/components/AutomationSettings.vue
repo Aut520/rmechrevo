@@ -2,7 +2,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { Check, LoaderCircle, Monitor, Power, PanelBottom, RefreshCw, Trash2 } from 'lucide-vue-next'
+import { Check, LoaderCircle, Monitor, Power, PanelBottom, RefreshCw } from 'lucide-vue-next'
 import { modes } from '../constants'
 import type { Automation } from '../types'
 const rules = defineModel<Automation>({ required: true })
@@ -12,8 +12,6 @@ const loading = ref(true)
 const saving = ref<StartupMode | null>(null)
 const startupError = ref('')
 const startupNotice = ref('')
-const name = ref('')
-const mode = ref(1)
 const sources = [{ key: 'plugged', label: '接通电源' }, { key: 'unplugged', label: '使用电池' }] as const
 const startupOptions = [
   { value: 'off', label: '关闭', icon: Power },
@@ -42,13 +40,6 @@ async function start(requested: StartupMode) {
     startupError.value = String(e)
   } finally { saving.value = null }
 }
-function add() {
-  const exe = name.value.trim()
-  if (!exe || exe.includes('/')) return
-  const programs = rules.value.programs.filter(p => p.name !== exe)
-  rules.value = { ...rules.value, programs: [...programs, { name: exe, mode: mode.value }] }
-  name.value = ''
-}
 </script>
 <template>
   <div class="automation">
@@ -66,23 +57,13 @@ function add() {
       <div v-if="startupError" class="startup-error"><p class="status-err" role="alert">{{ startupError }}</p><button class="text-btn" :disabled="loading || saving !== null" @click="loadStartup"><RefreshCw :size="13" />重试</button></div>
     </section>
     <strong>自动切换性能模式</strong>
+    <p class="muted">控制中心运行时按供电状态切换，最小化到托盘后仍生效。两项都选「保持当前」时，结束自动切换并恢复手动模式。</p>
     <label v-for="source in sources" :key="source.key">{{ source.label }}
       <select class="glass-input" :value="rules[source.key]" @change="rules = {...rules, [source.key]: +($event.target as HTMLSelectElement).value}">
         <option :value="-1">保持当前</option>
         <option v-for="m in modes" :key="m.id" :value="m.id">{{ m.name }}</option>
       </select>
     </label>
-    <strong>按应用切换</strong>
-    <p class="muted">控制中心运行时生效，含托盘。按可执行文件名匹配，列表靠前的应用优先。退出后恢复电源规则或之前的模式。</p>
-    <div v-for="rule in rules.programs" :key="rule.name" class="row">
-      <span>{{ rule.name }}</span>{{ modes[rule.mode]?.name }}
-      <button :title="'移除 ' + rule.name" @click="rules = {...rules, programs: rules.programs.filter(p => p.name !== rule.name)}"><Trash2 :size="16" /></button>
-    </div>
-    <div class="row">
-      <input v-model="name" class="glass-input" placeholder="文件名，如 blender" aria-label="可执行文件名" @keyup.enter="add" />
-      <select v-model="mode" class="glass-input" aria-label="应用性能模式"><option v-for="m in modes" :key="m.id" :value="m.id">{{ m.name }}</option></select>
-      <button class="btn btn-secondary" :disabled="!name.trim() || name.includes('/')" @click="add">保存</button>
-    </div>
   </div>
 </template>
 <style scoped>
@@ -99,9 +80,6 @@ function add() {
 .startup-check { position: absolute; top: 6px; right: 6px; }
 .startup-feedback { min-height: 34px; line-height: 1.6; }
 .startup-error { display: grid; justify-items: start; gap: 8px; overflow-wrap: anywhere; }
-label, .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.row span { overflow-wrap: anywhere; flex: 1; }
+label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 label select { width: 55%; }
-.row input { min-width: 0; }
-.row select { width: 108px; flex: none; }
 </style>

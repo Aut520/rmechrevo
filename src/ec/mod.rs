@@ -66,7 +66,11 @@ impl EcInterface {
             .map_err(|e| format!("读取 /proc/acpi/call 结果失败: {}", e))?;
         let trimmed = res.trim().trim_matches('\0').to_string();
         if trimmed.starts_with("Error:") {
-            return Err(format!("ACPI 调用失败 ({}): {}", call_str.trim_matches('\0'), trimmed));
+            return Err(format!(
+                "ACPI 调用失败 ({}): {}",
+                call_str.trim_matches('\0'),
+                trimmed
+            ));
         }
         Ok(trimmed)
     }
@@ -75,13 +79,7 @@ impl EcInterface {
         let cmd = format!("\\_SB.INOU.ECRR 0x{:04X}", addr);
         let s = self.acpi_call_unlocked(&cmd)?;
 
-        if let Some(hex_part) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            u8::from_str_radix(hex_part, 16)
-                .map_err(|e| format!("解析十六进制失败 (0x{:04X}): {}", addr, e))
-        } else {
-            s.parse::<u8>()
-                .map_err(|e| format!("解析十进制失败 (0x{:04X}): {}", addr, e))
-        }
+        parse_ec_byte(addr, &s)
     }
 
     fn write_unlocked(&self, addr: u16, val: u8) -> Result<(), String> {
@@ -121,6 +119,23 @@ impl EcInterface {
     }
 }
 
+fn parse_ec_byte(addr: u16, s: &str) -> Result<u8, String> {
+    let value = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => s.parse::<u32>(),
+    }
+    .map_err(|e| format!("EC 0x{addr:04X} 回读解析失败：{e}"))?;
+    // 原厂 ReadEC 取返回整数的低字节；只放宽强冷回读，其他寄存器仍严格校验范围。
+    if matches!(addr, registers::ADDR_MAFAN | registers::ADDR_STATUS_BYTE) {
+        let byte = value as u8;
+        if byte == 0xff {
+            return Err(format!("EC 0x{addr:04X} 回读无效：0x{value:02X}"));
+        }
+        return Ok(byte);
+    }
+    u8::try_from(value).map_err(|_| format!("EC 0x{addr:04X} 回读超出字节范围：0x{value:X}"))
+}
+
 pub struct EcLocked<'a> {
     ec: &'a EcInterface,
 }
@@ -142,5 +157,29 @@ impl<'a> EcLocked<'a> {
 impl Default for EcInterface {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_ec_byte, registers::*};
+
+    #[test]
+    fn fan_feedback_uses_the_windows_ec_byte_without_widening_other_reads() {
+        assert_eq!(parse_ec_byte(ADDR_MAFAN, "0X00000140"), Ok(0x40));
+        assert_eq!(parse_ec_byte(ADDR_STATUS_BYTE, "260"), Ok(4));
+        assert_eq!(parse_ec_byte(ADDR_STATUS_BYTE, "0x0"), Ok(0));
+        assert_eq!(parse_ec_byte(ADDR_TRIGGER, "0xff"), Ok(0xff));
+        assert!(parse_ec_byte(ADDR_TRIGGER, "0x104").is_err());
+        for bad in [
+            "",
+            "0xff",
+            "0xFFFFFFFF",
+            "0xffffffffffffffff",
+            "-1",
+            "Error:",
+        ] {
+            assert!(parse_ec_byte(ADDR_STATUS_BYTE, bad).is_err());
+        }
     }
 }

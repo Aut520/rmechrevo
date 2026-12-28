@@ -3,7 +3,6 @@
 // License: GPL-3.0
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 fn entry_value<'a>(file: &'a str, key: &str) -> Option<&'a str> {
@@ -134,36 +133,4 @@ mod startup_tests {
         fs::write(&path, "[Desktop Entry]\nX-RMechrevo-Managed=true\nExec=/usr/bin/rmechrevo\nX-GNOME-Autostart-enabled=false\n").unwrap();
         assert_eq!(startup_state_at(&path).unwrap(), "off");
     }
-}
-
-#[tauri::command]
-pub async fn matching_program(names: Vec<String>) -> Result<Option<String>, String> {
-    let uid = unsafe { libc::geteuid() };
-    let mut best = None;
-    for entry in fs::read_dir("/proc").map_err(|e| e.to_string())?.flatten() {
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .iter()
-            .all(u8::is_ascii_digit)
-        {
-            continue;
-        }
-        if !entry.metadata().is_ok_and(|metadata| metadata.uid() == uid) {
-            continue;
-        }
-        let Ok(exe) = fs::read_link(entry.path().join("exe")) else {
-            continue;
-        };
-        let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Some(index) = names.iter().position(|n| n == name) {
-            best = Some(index.min(best.unwrap_or(index)));
-            if index == 0 {
-                break;
-            }
-        }
-    }
-    Ok(best.map(|index| names[index].clone()))
 }

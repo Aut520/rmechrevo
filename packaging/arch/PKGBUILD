@@ -13,13 +13,12 @@ depends=(
   'glibc'
   'gtk3'
   'webkit2gtk-4.1'
-  'libayatana-appindicator'
   'librsvg'
   'systemd'
 )
 optdepends=(
   'acpi_call-dkms: Required for EC/ACPI register read/write via /proc/acpi/call'
-  'nvidia-utils: GPU frequency offset and S4 hibernate VRAM preservation'
+  'nvidia-utils: GPU frequency offset'
 )
 makedepends=('cargo' 'nodejs' 'npm' 'pkgconf')
 install=rmechrevo.install

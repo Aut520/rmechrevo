@@ -84,10 +84,19 @@ impl HotkeyListener {
         self._running.store(false, Ordering::SeqCst);
     }
 
+    pub fn running() -> bool {
+        ACTIVE_RUNNING.lock().is_ok_and(|slot| {
+            slot.as_ref().is_some_and(|active| active.load(Ordering::Acquire))
+        })
+    }
+
     pub fn detect_device() -> HotkeyStatus {
         let input_class = Path::new("/sys/class/input");
         if let Ok(entries) = fs::read_dir(input_class) {
             for entry in entries.flatten() {
+                if !entry.file_name().as_encoded_bytes().starts_with(b"event") {
+                    continue;
+                }
                 let name_path = entry.path().join("device/name");
                 if let Ok(name) = fs::read_to_string(&name_path) {
                     if name.trim().contains("Uniwill") && name.trim().contains("hotkeys") {

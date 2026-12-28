@@ -3,76 +3,71 @@
 // License: GPL-3.0
 
 import { ref, watch } from 'vue'
-import { invoke } from '@tauri-apps/api/core'
 import type { Automation } from '../types'
 
 const key = 'rmechrevo_rules'
-const defaults: Automation = { plugged: -1, unplugged: -1, programs: [] }
+
+function powerMode(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 3 ? value : -1
+}
 
 export function useAutomation(report: (message: string) => void) {
-  const rules = ref<Automation>(defaults)
+  const rules = ref<Automation>({ plugged: -1, unplugged: -1 })
   try {
     const saved = JSON.parse(localStorage.getItem(key) || 'null')
-    if (Array.isArray(saved?.programs)) rules.value = saved
+    rules.value = { plugged: powerMode(saved?.plugged), unplugged: powerMode(saved?.unplugged) }
   } catch { report('自动切换规则读取失败') }
-  const program = ref('')
-  let lastTrigger = ''
-  let restoreMode = -1
-  let checking = false
-  let checkedAt = 0
+
+  let lastSource: keyof Automation | null = null
+  let temporary = false
+  let session = 0
   let applying = false
   let retryAt = 0
-  watch(rules, value => {
-    checkedAt = 0
+
+  watch(rules, (value, previous) => {
     retryAt = 0
-    lastTrigger = ''
-    try { localStorage.setItem(key, JSON.stringify(value)) }
+    const { plugged, unplugged } = value
+    if (lastSource && (value[lastSource] !== previous[lastSource] || (plugged < 0 && unplugged < 0))) lastSource = null
+    try { localStorage.setItem(key, JSON.stringify({ plugged, unplugged })) }
     catch { report('自动切换规则保存失败') }
   })
 
-  async function evaluate(ac: boolean | null, mode: number, blocked: () => boolean, apply: (mode: number) => Promise<boolean>) {
-    if (checking || applying || Date.now() < retryAt || blocked() || mode < 0) return
+  function resetAutomation() {
+    session++
+    temporary = applying = false
+    retryAt = 0
+    lastSource = null
+  }
+
+  async function evaluate(ac: boolean | null, mode: number, blocked: () => boolean, apply: (mode: number | null) => Promise<boolean>) {
+    if (ac === null || mode < 0 || applying || blocked() || Date.now() < retryAt) return
+    const source = ac ? 'plugged' : 'unplugged'
+    if (source === lastSource) return
     const current = rules.value
-    const { programs, plugged, unplugged } = current
-    if (!programs.length && plugged < 0 && unplugged < 0 && !program.value) return
-    let match = program.value
-    if (!programs.length) match = ''
-    else if (Date.now() - checkedAt > 3000) {
-      checking = true
-      checkedAt = Date.now()
-      try {
-        match = await invoke<string | null>('matching_program', { names: programs.map(p => p.name) }) || ''
-      } catch (err) {
-        report('自动切换检测失败，' + err)
-        return
-      } finally { checking = false }
-    }
-    if (current !== rules.value || blocked()) return
-    const rule = programs.find(p => p.name === match)
-    const source = ac === null ? 'unknown' : ac ? 'ac' : 'dc'
-    const trigger = rule ? 'app:' + rule.name : source
-    if (lastTrigger === trigger) return
-    const nextRestoreMode = rule && !program.value ? mode : restoreMode
-    let target = rule?.mode ?? (ac === null ? -1 : ac ? plugged : unplugged)
-    if (!rule && program.value && target < 0) target = restoreMode
-    if (Number.isInteger(target) && target >= 0 && target <= 3 && target !== mode) {
+    const selected = powerMode(current[source])
+    const restore = temporary && current.plugged < 0 && current.unplugged < 0
+    if (restore || (selected >= 0 && selected !== mode)) {
+      const epoch = session
+      lastSource = null
       applying = true
       try {
-        if (!await apply(target)) {
-          retryAt = Date.now() + 3000
+        const ok = await apply(restore ? null : selected)
+        if (epoch !== session) return
+        if (!ok) {
+          if (current === rules.value) retryAt = Date.now() + 3000
           return
         }
+        temporary = !restore
       } catch (err) {
+        if (epoch !== session || current !== rules.value) return
         retryAt = Date.now() + 3000
         report('自动切换失败，' + err)
         return
-      } finally { applying = false }
+      } finally { if (epoch === session) applying = false }
       if (current !== rules.value) return
     }
     retryAt = 0
-    restoreMode = nextRestoreMode
-    lastTrigger = trigger
-    program.value = rule?.name || ''
+    lastSource = source
   }
-  return { rules, program, evaluate }
+  return { rules, evaluate, resetAutomation }
 }

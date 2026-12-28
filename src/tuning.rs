@@ -56,6 +56,42 @@ fn fan_steps(duty: u8, curve: Option<[u8; 10]>) -> Result<[u8; 10], String> {
 }
 
 impl CustomTuningConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        self.fan_tables()?;
+        if !(35..=140).contains(&self.cpu_pl1) {
+            return Err(format!("cpu_pl1 越界: {} (允许范围 35..=140)", self.cpu_pl1));
+        }
+        if !(35..=140).contains(&self.cpu_pl2) {
+            return Err(format!("cpu_pl2 越界: {} (允许范围 35..=140)", self.cpu_pl2));
+        }
+        if !(35..=215).contains(&self.cpu_pl4) {
+            return Err(format!("cpu_pl4 越界: {} (允许范围 35..=215)", self.cpu_pl4));
+        }
+        if self.cpu_pl1 > self.cpu_pl2 || self.cpu_pl2 > self.cpu_pl4 {
+            return Err(format!(
+                "功耗墙顺序非法: 必须满足 cpu_pl1 ({}) <= cpu_pl2 ({}) <= cpu_pl4 ({})",
+                self.cpu_pl1, self.cpu_pl2, self.cpu_pl4
+            ));
+        }
+        if !(20..=100).contains(&self.fan_left_duty) || !(20..=100).contains(&self.fan_right_duty) {
+            return Err(format!(
+                "风扇占空比越界: 左={}%, 右={}% (允许范围 20..=100)",
+                self.fan_left_duty, self.fan_right_duty
+            ));
+        }
+        if self.gpu_dynamic_boost > 25 {
+            return Err(format!("gpu_dynamic_boost 越界: {} (允许范围 0..=25)", self.gpu_dynamic_boost));
+        }
+        if !(-500..=500).contains(&self.gpu_core_offset) {
+            return Err(format!("gpu_core_offset 越界: {} (允许范围 -500..=500)", self.gpu_core_offset));
+        }
+        if !(-1000..=1500).contains(&self.gpu_mem_offset) {
+            return Err(format!("gpu_mem_offset 越界: {} (允许范围 -1000..=1500)", self.gpu_mem_offset));
+        }
+
+        Ok(())
+    }
+
     pub fn fan_tables(&self) -> Result<[[u8; 10]; 2], String> {
         Ok([
             fan_steps(self.fan_left_duty, self.fan_left_curve)?,
@@ -79,37 +115,7 @@ impl TuningManager {
 
     pub fn apply_tuning(&self, config: &CustomTuningConfig) -> Result<String, String> {
         let [left, right] = config.fan_tables()?;
-        if !(35..=140).contains(&config.cpu_pl1) {
-            return Err(format!("cpu_pl1 越界: {} (允许范围 35..=140)", config.cpu_pl1));
-        }
-        if !(35..=140).contains(&config.cpu_pl2) {
-            return Err(format!("cpu_pl2 越界: {} (允许范围 35..=140)", config.cpu_pl2));
-        }
-        if !(35..=215).contains(&config.cpu_pl4) {
-            return Err(format!("cpu_pl4 越界: {} (允许范围 35..=215)", config.cpu_pl4));
-        }
-        if config.cpu_pl1 > config.cpu_pl2 || config.cpu_pl2 > config.cpu_pl4 {
-            return Err(format!(
-                "功耗墙顺序非法: 必须满足 cpu_pl1 ({}) <= cpu_pl2 ({}) <= cpu_pl4 ({})",
-                config.cpu_pl1, config.cpu_pl2, config.cpu_pl4
-            ));
-        }
-        if !(20..=100).contains(&config.fan_left_duty) || !(20..=100).contains(&config.fan_right_duty) {
-            return Err(format!(
-                "风扇占空比越界: 左={}%, 右={}% (允许范围 20..=100)",
-                config.fan_left_duty, config.fan_right_duty
-            ));
-        }
-        if config.gpu_dynamic_boost > 25 {
-            return Err(format!("gpu_dynamic_boost 越界: {} (允许范围 0..=25)", config.gpu_dynamic_boost));
-        }
-        if !(-500..=500).contains(&config.gpu_core_offset) {
-            return Err(format!("gpu_core_offset 越界: {} (允许范围 -500..=500)", config.gpu_core_offset));
-        }
-        if !(-1000..=1500).contains(&config.gpu_mem_offset) {
-            return Err(format!("gpu_mem_offset 越界: {} (允许范围 -1000..=1500)", config.gpu_mem_offset));
-        }
-
+        config.validate()?;
         if !self.ec.is_available() {
             return Err("未挂载 /proc/acpi/call，无法向 EC 下发超频参数".into());
         }

@@ -2889,13 +2889,13 @@ dependencies = [
 name = "rmechrevo"
 version = "0.1.0"
 dependencies = [
+ "ksni",
  "libc",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-shell",
- "tray-icon",
 ]
 
 [[package]]
@@ -4077,7 +4077,6 @@ checksum = "b2b9c52859a94554803ccd4a24b98f74148ebc73b90676d783f3490b1bff9d72"
 dependencies = [
  "crossbeam-channel",
  "dirs",
- "ksni",
  "libappindicator",
  "muda",
  "objc2",

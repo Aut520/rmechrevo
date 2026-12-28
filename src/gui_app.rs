@@ -2,31 +2,25 @@
 // Repository: https://github.com/Aut520/rmechrevo
 // License: GPL-3.0
 
-use crate::battery::{BatteryInfo, BatteryManager};
-use crate::ipc::{IpcCommand, IpcEvent, IPC_SOCKET_PATH};
+use crate::battery::BatteryManager;
+use crate::ipc::{IPC_SOCKET_PATH, IpcCommand, IpcEvent, PROTOCOL_VERSION, Request, Response};
 use crate::sensors::HardwareSensors;
+use crate::tray::{Action, Status, Tray};
 use crate::tuning::CustomTuningConfig;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{self, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 
 const HIDDEN_TRAY_RETRIES: usize = 10;
 const HIDDEN_TRAY_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const TRAY_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
-
-fn send_ipc_command(sender: &SyncSender<IpcCommand>, cmd: IpcCommand, source: &str) {
-    if let Err(e) = sender.try_send(cmd) {
-        crate::log_error!("[IPC 发送失败] 来源={}: {}", source, e);
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CloseDisposition {
@@ -63,64 +57,75 @@ pub struct TelemetryPayload {
     pub gpu_temp: Option<f32>,
     pub fan_cpu_rpm: Option<u32>,
     pub fan_gpu_rpm: Option<u32>,
-    pub battery: Option<BatteryInfo>,
 }
 
+type ShutdownResult = Result<(), String>;
+
+#[derive(Clone, Default)]
 struct AppIpcState {
-    cmd_sender: SyncSender<IpcCommand>,
-    is_connected: Arc<AtomicBool>,
-    shutdown_ack: Arc<(Mutex<Option<bool>>, Condvar)>,
+    sender: Arc<Mutex<Option<SyncSender<Request>>>>,
+    shutdown: Arc<Mutex<Option<mpsc::Sender<ShutdownResult>>>>,
+    tray_ready: Arc<AtomicBool>,
+    frontend_ready: Arc<AtomicBool>,
 }
 
-#[derive(Clone)]
-struct TrayMenuHandles {
-    mode_submenu: Submenu<tauri::Wry>,
-    rage_i: CheckMenuItem<tauri::Wry>,
-    bal_i: CheckMenuItem<tauri::Wry>,
-    off_i: CheckMenuItem<tauri::Wry>,
-    custom_i: CheckMenuItem<tauri::Wry>,
-    fan_i: MenuItem<tauri::Wry>,
-}
-
-fn mode_label(mode: i32) -> &'static str {
-    match mode {
-        0 => "狂暴模式",
-        1 => "均衡模式",
-        2 => "办公模式",
-        3 => "自定义模式",
-        _ => "未知模式",
+impl AppIpcState {
+    fn send(&self, request: impl Into<Request>) -> Result<(), String> {
+        self.sender
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or("守护服务未连接")?
+            .try_send(request.into())
+            .map_err(|e| format!("发送指令失败: {e}"))
+    }
+    fn connected(&self) -> bool {
+        self.sender.lock().unwrap().is_some()
+    }
+    fn shutdown_result(&self, result: ShutdownResult) {
+        if let Some(waiter) = self.shutdown.lock().unwrap().take() {
+            let _ = waiter.send(result);
+        }
     }
 }
 
-impl TrayMenuHandles {
-    fn sync_mode(&self, app: &tauri::AppHandle, mode: Option<i32>) {
-        let handles = self.clone();
-        let _ = app.run_on_main_thread(move || {
-            let title = match mode {
-                Some(m) => format!("当前模式：{}", mode_label(m)),
-                None => "当前模式：连接中".to_string(),
-            };
-            let _ = handles.mode_submenu.set_text(title);
-            let _ = handles.mode_submenu.set_enabled(mode.is_some());
-            let _ = handles.fan_i.set_enabled(mode.is_some());
-            let _ = handles.rage_i.set_checked(mode == Some(0));
-            let _ = handles.bal_i.set_checked(mode == Some(1));
-            let _ = handles.off_i.set_checked(mode == Some(2));
-            let _ = handles.custom_i.set_checked(mode == Some(3));
-        });
+fn show_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
     }
+}
 
-    fn sync_fan_boost(&self, app: &tauri::AppHandle, enabled: bool) {
-        let handles = self.clone();
-        let _ = app.run_on_main_thread(move || {
-            let label = if enabled {
-                "暴风强冷：已开启"
-            } else {
-                "暴风强冷：已关闭"
-            };
-            let _ = handles.fan_i.set_text(label);
-        });
+fn report_error(app: &tauri::AppHandle, message: String) {
+    crate::log_error!("[GUI] {message}");
+    show_window(app);
+    let _ = app.emit("ipc-event", Response::error(None, "Tray", message));
+}
+
+fn request_daemon_shutdown_and_exit(app: tauri::AppHandle, state: AppIpcState) {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut waiter = state.shutdown.lock().unwrap();
+        if waiter.is_some() {
+            return;
+        }
+        *waiter = Some(tx);
     }
+    thread::spawn(move || {
+        let result = state
+            .send(IpcCommand::ExitAndRestoreHardware)
+            .and_then(|_| {
+                rx.recv_timeout(Duration::from_secs(180))
+                    .unwrap_or_else(|_| Err("未收到硬件还原回执，请检查服务状态".into()))
+            });
+        if let Err(err) = result {
+            state.shutdown.lock().unwrap().take();
+            report_error(&app, err);
+        } else {
+            app.exit(0);
+        }
+    });
 }
 
 fn require_bool(payload: &serde_json::Value, key: &str) -> Result<bool, String> {
@@ -142,7 +147,10 @@ fn require_i32_range(
         .ok_or_else(|| format!("缺少或无效的整数参数: {}", key))?;
     let val = i32::try_from(raw).map_err(|_| format!("参数 {} 超出 i32 范围", key))?;
     if !(min..=max).contains(&val) {
-        return Err(format!("参数 {} 超出有效范围 ({}..={}): {}", key, min, max, val));
+        return Err(format!(
+            "参数 {} 超出有效范围 ({}..={}): {}",
+            key, min, max, val
+        ));
     }
     Ok(val)
 }
@@ -159,40 +167,21 @@ fn require_u8_range(
         .ok_or_else(|| format!("缺少或无效的无符号整数参数: {}", key))?;
     let val = u8::try_from(raw).map_err(|_| format!("参数 {} 超出 u8 范围", key))?;
     if !(min..=max).contains(&val) {
-        return Err(format!("参数 {} 超出有效范围 ({}..={}): {}", key, min, max, val));
+        return Err(format!(
+            "参数 {} 超出有效范围 ({}..={}): {}",
+            key, min, max, val
+        ));
     }
     Ok(val)
-}
-
-fn request_daemon_shutdown_and_exit(
-    cmd_sender: &SyncSender<IpcCommand>,
-    is_connected: &AtomicBool,
-    shutdown_ack: &(Mutex<Option<bool>>, Condvar),
-) {
-    if is_connected.load(Ordering::SeqCst) {
-        let (lock, cvar) = shutdown_ack;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = None;
-            if cmd_sender.try_send(IpcCommand::ExitAndRestoreHardware).is_ok() {
-                let _ = cvar.wait_timeout_while(guard, Duration::from_millis(2500), |ack| {
-                    ack.is_none()
-                });
-            }
-        }
-    }
-    std::process::exit(0);
 }
 
 #[tauri::command]
 fn send_command(
     action: String,
     payload: serde_json::Value,
+    request_id: Option<String>,
     state: State<'_, AppIpcState>,
 ) -> Result<(), String> {
-    if !state.is_connected.load(Ordering::SeqCst) {
-        return Err("守护服务未连接，已拒绝发送指令".into());
-    }
-
     let cmd = match action.as_str() {
         "SetMode" => {
             let mode = require_i32_range(&payload, "mode", 0, 3)?;
@@ -236,8 +225,7 @@ fn send_command(
                     .get("index")
                     .and_then(|v| v.as_u64())
                     .ok_or_else(|| "缺少 RGB 颜色 (r/g/b) 或预设索引 (index)".to_string())?;
-                let idx = usize::try_from(raw_idx)
-                    .map_err(|_| "RGB 预设索引无效".to_string())?;
+                let idx = usize::try_from(raw_idx).map_err(|_| "RGB 预设索引无效".to_string())?;
                 RGB_PRESETS
                     .get(idx)
                     .copied()
@@ -282,26 +270,34 @@ fn send_command(
             IpcCommand::SetDgpuRuntimePower { power_on }
         }
         "InstallDrivers" => IpcCommand::InstallDrivers,
-        "InstallAcpiPatches" => IpcCommand::InstallAcpiPatches,
-        "RollbackAcpiPatches" => IpcCommand::RollbackAcpiPatches,
-        "InstallHibernateFix" => IpcCommand::InstallHibernateFix,
-        "RollbackHibernateFix" => IpcCommand::RollbackHibernateFix,
+        "SetAutomaticMode" => {
+            let mode = match payload.get("mode") {
+                Some(serde_json::Value::Null) => None,
+                _ => Some(require_i32_range(&payload, "mode", 0, 3)?),
+            };
+            IpcCommand::SetAutomaticMode { mode }
+        }
         "ExitAndRestoreHardware" => IpcCommand::ExitAndRestoreHardware,
         "GetStatus" => IpcCommand::GetStatus,
         "WakeupGui" => IpcCommand::WakeupGui,
         other => return Err(format!("未知操作指令: {}", other)),
     };
 
-    state
-        .cmd_sender
-        .try_send(cmd)
-        .map_err(|e| format!("发送指令失败: {}", e))
+    state.send(Request {
+        request_id,
+        command: cmd,
+    })
 }
 
 #[tauri::command]
 fn hide_window(app_handle: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app_handle.get_webview_window("main") {
-        match close_disposition(app_handle.tray_by_id("RMechrevo").is_some()) {
+        match close_disposition(
+            app_handle
+                .state::<AppIpcState>()
+                .tray_ready
+                .load(Ordering::Acquire),
+        ) {
             CloseDisposition::HideToTray => window.hide().map_err(|e| e.to_string())?,
             CloseDisposition::CloseApplication => app_handle.exit(0),
         }
@@ -334,35 +330,9 @@ fn toggle_maximize(app_handle: tauri::AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn quit_app(state: State<'_, AppIpcState>) -> Result<(), String> {
-    crate::log_debug!("[Tauri 客户端] 收到退出请求，通知守护服务脱机恢复出厂自主模式...");
-    request_daemon_shutdown_and_exit(&state.cmd_sender, &state.is_connected, &state.shutdown_ack);
-    Ok(())
-}
-
-#[tauri::command]
-fn get_initial_status() -> crate::config::AppConfig {
-    crate::config::AppConfig::load_readonly().unwrap_or_default()
-}
-
-#[tauri::command]
-fn get_system_info() -> crate::sensors::SystemDriverStatus {
-    HardwareSensors::get_system_status()
-}
-
-#[tauri::command]
-fn get_hibernate_status() -> crate::hibernate::HibernateStatus {
-    crate::hibernate::HibernateManager::check_status()
-}
-
-#[tauri::command]
-fn get_acpi_patch_status() -> crate::acpi_patches::AcpiPatchStatus {
-    crate::acpi_patches::AcpiPatchManager::check_status()
-}
-
-#[tauri::command]
 fn check_ipc_connected(state: State<'_, AppIpcState>) -> bool {
-    state.is_connected.load(Ordering::SeqCst)
+    state.frontend_ready.store(true, Ordering::Release);
+    state.connected()
 }
 
 pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
@@ -381,38 +351,27 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
     crate::logger::init_log_level();
     crate::log_info!("[GUI] 控制中心启动");
 
-    let (cmd_tx, cmd_rx): (SyncSender<IpcCommand>, Receiver<IpcCommand>) = sync_channel(64);
-    let cmd_rx = Arc::new(Mutex::new(cmd_rx));
-    let is_connected = Arc::new(AtomicBool::new(false));
-    let fan_boost = Arc::new(AtomicBool::new(false));
-    let shutdown_ack = Arc::new((Mutex::new(None), Condvar::new()));
-
+    let state = AppIpcState::default();
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .manage(AppIpcState {
-            cmd_sender: cmd_tx.clone(),
-            is_connected: Arc::clone(&is_connected),
-            shutdown_ack: Arc::clone(&shutdown_ack),
-        })
+        .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
             send_command,
             hide_window,
             minimize_window,
             toggle_maximize,
-            quit_app,
-            get_initial_status,
-            get_system_info,
-            get_hibernate_status,
-            get_acpi_patch_status,
             check_ipc_connected,
             crate::desktop::startup_state,
-            crate::desktop::configure_startup,
-            crate::desktop::matching_program
+            crate::desktop::configure_startup
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if close_disposition(window.app_handle().tray_by_id("RMechrevo").is_some())
-                    == CloseDisposition::HideToTray
+                if close_disposition(
+                    window
+                        .state::<AppIpcState>()
+                        .tray_ready
+                        .load(Ordering::Acquire),
+                ) == CloseDisposition::HideToTray
                 {
                     api.prevent_close();
                     let _ = window.hide();
@@ -432,9 +391,11 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
                     let target_w = (logical_width as f64 * 0.62).round() as u32;
                     let target_h = (logical_height as f64 * 0.72).round() as u32;
 
-                    let w = target_w.clamp(1160, 1440)
+                    let w = target_w
+                        .clamp(1160, 1440)
                         .min(logical_width.saturating_sub(32).max(960));
-                    let h = target_h.clamp(740, 960)
+                    let h = target_h
+                        .clamp(740, 960)
                         .min(logical_height.saturating_sub(56).max(620));
 
                     let _ = window.set_size(tauri::LogicalSize::new(w, h));
@@ -442,338 +403,40 @@ pub fn run_gui_app() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            let show_i = MenuItem::with_id(app, "show", "显示控制中心", true, None::<&str>)?;
-            let sep_top = PredefinedMenuItem::separator(app)?;
-            let rage_i = CheckMenuItem::with_id(app, "rage", "狂暴模式", true, false, None::<&str>)?;
-            let bal_i = CheckMenuItem::with_id(app, "bal", "均衡模式", true, false, None::<&str>)?;
-            let off_i = CheckMenuItem::with_id(app, "off", "办公模式", true, false, None::<&str>)?;
-            let custom_i = CheckMenuItem::with_id(app, "custom", "自定义模式", true, false, None::<&str>)?;
-            let mode_submenu = Submenu::with_id_and_items(
-                app,
-                "mode_menu",
-                "当前模式：连接中",
-                true,
-                &[&rage_i, &bal_i, &off_i, &custom_i],
-            )?;
-            let fan_i = MenuItem::with_id(app, "fan", "暴风强冷：已关闭", true, None::<&str>)?;
-            let sep_bottom = PredefinedMenuItem::separator(app)?;
-            let quit_ui_i = MenuItem::with_id(app, "quit_ui", "关闭界面（保持后台守护）", true, None::<&str>)?;
-            let quit_restore_i = MenuItem::with_id(app, "quit_restore", "还原硬件并停止服务", true, None::<&str>)?;
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &show_i,
-                    &sep_top,
-                    &mode_submenu,
-                    &fan_i,
-                    &sep_bottom,
-                    &quit_ui_i,
-                    &quit_restore_i,
-                ],
-            )?;
-
-            let tray_handles = TrayMenuHandles {
-                mode_submenu,
-                rage_i,
-                bal_i,
-                off_i,
-                custom_i,
-                fan_i,
-            };
-            let tray_handles_for_ipc = tray_handles.clone();
-
-            tray_handles.sync_mode(&app_handle, None);
-            let hidden_start = std::env::args().any(|arg| arg == "--hidden");
-            let build_tray = {
-                let app_handle = app_handle.clone();
-                let cmd_tx = cmd_tx.clone();
-                let fan_boost = Arc::clone(&fan_boost);
-                let is_connected = Arc::clone(&is_connected);
-                let shutdown_ack = Arc::clone(&shutdown_ack);
-                move || {
-                let tx_tray = cmd_tx.clone();
-                let tx_tray_click = cmd_tx.clone();
-                let fan_boost_tray = Arc::clone(&fan_boost);
-                let is_connected_tray = Arc::clone(&is_connected);
-                let shutdown_ack_tray = Arc::clone(&shutdown_ack);
-                let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
-                    .ok()
-                    .or_else(|| app_handle.default_window_icon().cloned());
-                let mut tray_builder = TrayIconBuilder::with_id("RMechrevo")
-                    .menu(&menu)
-                    .title("RMechrevo")
-                    .show_menu_on_left_click(false);
-                if let Some(icon) = tray_icon {
-                    tray_builder = tray_builder.icon(icon);
-                }
-                tray_builder
-                    .on_menu_event(move |app, event| {
-                        let id = event.id.as_ref();
-                        if matches!(id, "rage" | "bal" | "off" | "custom" | "fan")
-                            && !is_connected_tray.load(Ordering::SeqCst)
-                        {
-                            return;
-                        }
-                        match id {
-                            "show" => {
-                                if let Some(window) = app.get_webview_window("main") {
-                                    let _ = window.show();
-                                    let _ = window.set_focus();
-                                    send_ipc_command(&tx_tray, IpcCommand::GetStatus, "tray:show");
-                                }
-                            }
-                            "rage" => {
-                                send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 0 }, "tray:rage");
-                            }
-                            "bal" => {
-                                send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 1 }, "tray:bal");
-                            }
-                            "off" => {
-                                send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 2 }, "tray:off");
-                            }
-                            "custom" => {
-                                send_ipc_command(&tx_tray, IpcCommand::SetMode { mode: 3 }, "tray:custom");
-                            }
-                            "fan" => {
-                                let cur = fan_boost_tray.load(Ordering::SeqCst);
-                                send_ipc_command(&tx_tray, IpcCommand::SetFanBoost { enabled: !cur }, "tray:fan");
-                            }
-                            "quit_ui" => {
-                                app.exit(0);
-                            }
-                            "quit_restore" => {
-                                crate::log_debug!("[托盘] 用户点击还原硬件并停止服务...");
-                                let tx = tx_tray.clone();
-                                let conn = Arc::clone(&is_connected_tray);
-                                let ack = Arc::clone(&shutdown_ack_tray);
-                                thread::spawn(move || {
-                                    request_daemon_shutdown_and_exit(&tx, &conn, &ack);
-                                });
-                            }
-                            _ => {}
-                        }
-                    })
-                    .on_tray_icon_event(move |tray, event| {
-                        if let TrayIconEvent::Click { .. } = event {
-                            let app = tray.app_handle();
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                                send_ipc_command(&tx_tray_click, IpcCommand::GetStatus, "tray:click");
-                            }
-                        }
-                    })
-                    .build(&app_handle)
-                }
-            };
-            let tray = build_tray();
-            if !hidden_start {
-                if let Some(window) = app.get_webview_window("main") {
-                    window.show()?;
-                }
+            let hidden = std::env::args().any(|a| a == "--hidden");
+            if !hidden {
+                show_window(&app_handle);
             }
-            if let Err(error) = tray {
-                crate::log_info!("[GUI] 等待桌面托盘服务，将在后台重试: {}", error);
-                let app_retry = app_handle.clone();
-                thread::spawn(move || {
-                    for attempt in 1usize.. {
-                        thread::sleep(if attempt <= HIDDEN_TRAY_RETRIES {
-                            HIDDEN_TRAY_RETRY_INTERVAL
-                        } else {
-                            TRAY_RECOVERY_INTERVAL
-                        });
-                        let (tx, rx) = sync_channel(1);
-                        let build = build_tray.clone();
-                        let handle = app_retry.clone();
-                        if app_retry.run_on_main_thread(move || {
-                            let result = build();
-                            if result.is_ok() {
-                                crate::log_info!("[GUI] 托盘在第 {} 次重试后就绪", attempt);
-                            } else if attempt == HIDDEN_TRAY_RETRIES
-                                && should_show_main_window(hidden_start, false)
-                            {
-                                if hidden_start {
-                                    if let Some(window) = handle.get_webview_window("main") {
-                                        if let Err(error) = window.show() {
-                                            crate::log_error!("[GUI] 显示托盘故障窗口失败: {}", error);
-                                        }
-                                    }
-                                }
-                                crate::log_error!("[GUI] 托盘仍不可用，保留窗口入口并继续后台重试: {:?}", result.err());
-                                let _ = tx.send(false);
-                                return;
-                            }
-                            let _ = tx.send(result.is_ok());
-                        }).is_err() || rx.recv().unwrap_or(true) {
-                            break;
-                        }
-                    }
-                });
-            }
-
-            let cmd_rx_clone = Arc::clone(&cmd_rx);
-            let cmd_tx_for_reconnect = cmd_tx.clone();
-            let app_handle_for_ipc = app_handle.clone();
-            let is_connected_for_thread = Arc::clone(&is_connected);
-            let fan_boost_for_ipc = Arc::clone(&fan_boost);
-            let shutdown_ack_for_ipc = Arc::clone(&shutdown_ack);
-
-            thread::spawn(move || {
-                loop {
-                    match UnixStream::connect(IPC_SOCKET_PATH) {
-                        Ok(stream) => {
-                            crate::log_debug!("[Tauri IPC] 成功建立与硬件守护服务的长连接: {}", IPC_SOCKET_PATH);
-                            is_connected_for_thread.store(true, Ordering::SeqCst);
-                            send_ipc_command(&cmd_tx_for_reconnect, IpcCommand::GetStatus, "ipc:reconnect");
-                            let _ = app_handle_for_ipc.emit("connection-status", serde_json::json!({
-                                "connected": true,
-                                "message": "硬件守护直通服务已连接"
-                            }));
-
-                            let stream_write = match stream.try_clone() {
-                                Ok(s) => s,
-                                Err(_) => {
-                                    thread::sleep(Duration::from_secs(1));
-                                    continue;
-                                }
-                            };
-
-                            let conn_alive = Arc::new(AtomicBool::new(true));
-                            let conn_alive_write = Arc::clone(&conn_alive);
-                            let rx_clone = Arc::clone(&cmd_rx_clone);
-                            let mut write_stream = stream_write;
-
-                            let _write_handle = thread::spawn(move || {
-                                while conn_alive_write.load(Ordering::SeqCst) {
-                                    let cmd_opt = {
-                                        let rx = rx_clone.lock().unwrap();
-                                        rx.recv_timeout(Duration::from_millis(100)).ok()
-                                    };
-                                    if let Some(cmd) = cmd_opt {
-                                        if let Ok(json) = serde_json::to_string(&cmd) {
-                                            if write_stream.write_all(format!("{}\n", json).as_bytes()).is_err() {
-                                                break;
-                                            }
-                                            let _ = write_stream.flush();
-                                        }
-                                    }
-                                }
-                            });
-
-                            let reader = BufReader::new(stream);
-                            let app_h = app_handle_for_ipc.clone();
-                            for line in reader.lines() {
-                                match line {
-                                    Ok(text) => {
-                                        if let Ok(event) = serde_json::from_str::<IpcEvent>(&text) {
-                                            match &event {
-                                                IpcEvent::WakeupRequested => {
-                                                    if let Some(window) = app_h.get_webview_window("main") {
-                                                        let _ = window.show();
-                                                        let _ = window.set_focus();
-                                                    }
-                                                }
-                                                IpcEvent::FullStatus {
-                                                    mode,
-                                                    custom_mode_enabled,
-                                                    fan_boost: fb,
-                                                    ..
-                                                } => {
-                                                    fan_boost_for_ipc.store(*fb, Ordering::SeqCst);
-                                                    let active_mode = if *custom_mode_enabled { 3 } else { *mode };
-                                                    tray_handles_for_ipc.sync_mode(&app_h, Some(active_mode));
-                                                    tray_handles_for_ipc.sync_fan_boost(&app_h, *fb);
-                                                }
-                                                IpcEvent::ModeChanged {
-                                                    success: true,
-                                                    mode,
-                                                    ..
-                                                } => {
-                                                    tray_handles_for_ipc.sync_mode(&app_h, Some(*mode));
-                                                }
-                                                IpcEvent::CustomModeChanged {
-                                                    success: true,
-                                                    enabled,
-                                                    ..
-                                                } => {
-                                                    if *enabled {
-                                                        tray_handles_for_ipc.sync_mode(&app_h, Some(3));
-                                                    } else {
-                                                        send_ipc_command(&cmd_tx_for_reconnect, IpcCommand::GetStatus, "ipc:custom_exit");
-                                                    }
-                                                }
-                                                IpcEvent::FanBoostChanged {
-                                                    success: true,
-                                                    enabled,
-                                                    ..
-                                                } => {
-                                                    fan_boost_for_ipc.store(*enabled, Ordering::SeqCst);
-                                                    tray_handles_for_ipc.sync_fan_boost(&app_h, *enabled);
-                                                }
-                                                IpcEvent::ShutdownAck { success, .. } => {
-                                                    let (lock, cvar) = &*shutdown_ack_for_ipc;
-                                                    if let Ok(mut guard) = lock.lock() {
-                                                        *guard = Some(*success);
-                                                        cvar.notify_all();
-                                                    }
-                                                }
-                                                _ => {}
-                                            }
-                                            let _ = app_h.emit("ipc-event", event);
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-
-                            conn_alive.store(false, Ordering::SeqCst);
-                            is_connected_for_thread.store(false, Ordering::SeqCst);
-                            tray_handles_for_ipc.sync_mode(&app_handle_for_ipc, None);
-                            crate::log_debug!("[Tauri IPC] 守护连接中断，准备进入自动重连循环...");
-                            let _ = app_handle_for_ipc.emit("connection-status", serde_json::json!({
-                                "connected": false,
-                                "message": "硬件守护服务连接中断 (正在自动重连...)"
-                            }));
-                        }
-                        Err(_) => {
-                            is_connected_for_thread.store(false, Ordering::SeqCst);
-                            let _ = app_handle_for_ipc.emit("connection-status", serde_json::json!({
-                                "connected": false,
-                                "message": "硬件守护连接中..."
-                            }));
-                        }
-                    }
-                    thread::sleep(Duration::from_secs(1));
-                }
-            });
-
-            let app_handle_for_sensors = app_handle.clone();
-            thread::spawn(move || {
-                loop {
-                    thread::sleep(Duration::from_secs(1));
-                    let readings = HardwareSensors::read_all();
-                    let bat_info = BatteryManager::read_sysfs_snapshot();
-                    let payload = TelemetryPayload {
-                        cpu_temp: readings.cpu_temp,
-                        gpu_temp: readings.gpu_temp,
-                        fan_cpu_rpm: readings.fan_cpu_rpm,
-                        fan_gpu_rpm: readings.fan_gpu_rpm,
-                        battery: bat_info,
-                    };
-                    let _ = app_handle_for_sensors.emit("telemetry", payload);
-                }
-            });
-
+            let image = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
+            let icon = ksni::Icon {
+                width: image.width() as i32,
+                height: image.height() as i32,
+                data: image
+                    .rgba()
+                    .chunks_exact(4)
+                    .flat_map(|p| [p[3], p[0], p[1], p[2]])
+                    .collect(),
+            };
+            let (actions, rx) = mpsc::channel();
+            start_tray(
+                app_handle.clone(),
+                state.clone(),
+                hidden,
+                icon,
+                actions.clone(),
+                rx,
+            );
+            start_telemetry(app_handle.clone(), state.clone());
+            thread::spawn(move || ipc_loop(app_handle, state, actions));
             Ok(())
         })
         .run(tauri::generate_context!())?;
-
     Ok(())
 }
 
 #[cfg(test)]
 mod startup_tray_tests {
-    use super::{close_disposition, should_show_main_window, CloseDisposition};
+    use super::{CloseDisposition, close_disposition, should_show_main_window};
 
     #[test]
     fn close_without_a_tray_exits_instead_of_minimizing() {
@@ -788,4 +451,243 @@ mod startup_tray_tests {
         assert!(should_show_main_window(false, true));
         assert!(should_show_main_window(false, false));
     }
+}
+
+fn start_tray(
+    app: tauri::AppHandle,
+    state: AppIpcState,
+    hidden: bool,
+    icon: ksni::Icon,
+    actions: mpsc::Sender<Action>,
+    rx: mpsc::Receiver<Action>,
+) {
+    thread::spawn(move || {
+        let mut tray = Tray {
+            actions,
+            status: Status::default(),
+            available: state.tray_ready.clone(),
+            icon,
+        };
+        let mut attempt = 0;
+        let handle = loop {
+            match tray.register() {
+                Ok(handle) => break handle,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt == 1 {
+                        crate::log_info!("托盘尚未就绪: {e}");
+                    }
+                    if attempt == HIDDEN_TRAY_RETRIES && hidden {
+                        show_window(&app);
+                    }
+                    thread::sleep(if attempt <= HIDDEN_TRAY_RETRIES {
+                        HIDDEN_TRAY_RETRY_INTERVAL
+                    } else {
+                        TRAY_RECOVERY_INTERVAL
+                    });
+                    while let Ok(Action::Sync(status)) = rx.try_recv() {
+                        tray.status = status;
+                    }
+                }
+            }
+        };
+        if should_show_main_window(hidden, state.tray_ready.load(Ordering::Acquire)) && hidden {
+            show_window(&app);
+        }
+        for action in rx {
+            let result = match action {
+                Action::Sync(status) => {
+                    if status != tray.status {
+                        tray.status = status;
+                        if handle.update(move |t| t.status = status).is_none() {
+                            state.tray_ready.store(false, Ordering::Release);
+                            report_error(&app, "托盘连接中断，请重新启动控制中心".into());
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Action::Lost => {
+                    show_window(&app);
+                    continue;
+                }
+                Action::Show => {
+                    show_window(&app);
+                    continue;
+                }
+                Action::Mode(mode) => state.send(IpcCommand::SetMode { mode }),
+                Action::Fan(enabled) => state.send(IpcCommand::SetFanBoost { enabled }),
+                Action::Quit => {
+                    app.exit(0);
+                    break;
+                }
+                Action::Restore => {
+                    request_daemon_shutdown_and_exit(app.clone(), state.clone());
+                    continue;
+                }
+            };
+            if let Err(e) = result {
+                report_error(&app, e);
+            }
+        }
+    });
+}
+
+fn update_status(status: &mut Status, event: &IpcEvent) {
+    match event {
+        IpcEvent::FullStatus {
+            mode, fan_boost, ..
+        } => {
+            *status = Status {
+                online: true,
+                mode: (0..=3).contains(mode).then_some(*mode),
+                fan: *fan_boost,
+            };
+        }
+        IpcEvent::ModeChanged {
+            success: true,
+            mode,
+            fan_boost,
+            ..
+        } => {
+            status.mode = Some(*mode);
+            status.fan = fan_boost.unwrap_or(false);
+        }
+        IpcEvent::FanBoostChanged {
+            success: true,
+            enabled,
+            ..
+        } => status.fan = *enabled,
+        _ => {}
+    }
+}
+
+fn ipc_loop(app: tauri::AppHandle, state: AppIpcState, actions: mpsc::Sender<Action>) {
+    while !state.frontend_ready.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    loop {
+        if let Ok(stream) = UnixStream::connect(IPC_SOCKET_PATH) {
+            if let Err(e) = handle_connection(&app, &state, &actions, stream) {
+                crate::log_debug!("守护连接已断开：{e}");
+            }
+            state.sender.lock().unwrap().take();
+            state.shutdown_result(Err("守护连接中断，无法确认硬件已还原".into()));
+            let _ = actions.send(Action::Sync(Status::default()));
+            let _ = app.emit("connection-status", false);
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn handle_connection(
+    app: &tauri::AppHandle,
+    state: &AppIpcState,
+    actions: &mpsc::Sender<Action>,
+    stream: UnixStream,
+) -> std::io::Result<()> {
+    let mut writer = stream.try_clone()?;
+    writer.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let (tx, rx) = sync_channel::<Request>(64);
+    let mut status = Status::default();
+    let mut announced = false;
+    let mut reader = BufReader::new(stream);
+    let thread = thread::spawn(move || {
+        for request in rx {
+            let Ok(mut msg) = serde_json::to_vec(&request) else {
+                break;
+            };
+            msg.push(b'\n');
+            if writer.write_all(&msg).is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown(Shutdown::Both);
+    });
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        if !matches!(reader.read_line(&mut buf),Ok(n) if n>0) {
+            break;
+        }
+        let Ok(message) = serde_json::from_str::<Response>(&buf) else {
+            continue;
+        };
+        if let IpcEvent::FullStatus {
+            protocol_version, ..
+        } = &message.event
+        {
+            if *protocol_version < PROTOCOL_VERSION {
+                let _ = app.emit(
+                    "ipc-event",
+                    Response::error(
+                        None,
+                        "Version",
+                        "守护服务版本过旧，请升级并重启守护服务".into(),
+                    ),
+                );
+                continue;
+            }
+            if !announced {
+                *state.sender.lock().unwrap() = Some(tx.clone());
+                announced = true;
+                let _ = app.emit("connection-status", true);
+            }
+        }
+        let prev = status;
+        update_status(&mut status, &message.event);
+        if status != prev {
+            let _ = actions.send(Action::Sync(status));
+        }
+        match &message.event {
+            IpcEvent::WakeupRequested => show_window(app),
+            IpcEvent::ShutdownAck { success, message } => state.shutdown_result(if *success {
+                Ok(())
+            } else {
+                Err(message.clone())
+            }),
+            IpcEvent::Error { action, message } if action == "ExitAndRestoreHardware" => {
+                state.shutdown_result(Err(message.clone()))
+            }
+            IpcEvent::FanSpeeds { cpu, gpu } => {
+                let _ = app.emit("ec-fans", (*cpu, *gpu));
+            }
+            _ => {
+                let _ = app.emit("ipc-event", message);
+            }
+        }
+    }
+    state.sender.lock().unwrap().take();
+    drop(tx);
+    let _ = reader.get_ref().shutdown(Shutdown::Both);
+    let _ = thread.join();
+    Ok(())
+}
+
+fn start_telemetry(app: tauri::AppHandle, state: AppIpcState) {
+    let ac_app = app.clone();
+    thread::spawn(move || {
+        loop {
+            let battery = BatteryManager::read_sysfs_snapshot();
+            let _ = ac_app.emit("power-sample", battery);
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+    thread::spawn(move || {
+        loop {
+            let readings = HardwareSensors::read_all();
+            let fallback = readings.fan_cpu_rpm.is_none() || readings.fan_gpu_rpm.is_none();
+            let payload = TelemetryPayload {
+                cpu_temp: readings.cpu_temp,
+                gpu_temp: readings.gpu_temp,
+                fan_cpu_rpm: readings.fan_cpu_rpm,
+                fan_gpu_rpm: readings.fan_gpu_rpm,
+            };
+            let _ = app.emit("telemetry", payload);
+            if fallback && state.connected() {
+                let _ = state.send(IpcCommand::GetFanSpeeds);
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
 }

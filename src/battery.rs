@@ -2,10 +2,10 @@
 // Repository: https://github.com/Aut520/rmechrevo
 // License: GPL-3.0
 
+use crate::ec::{EcInterface, registers::*};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use crate::ec::{EcInterface, registers::*};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatteryLimitMode {
@@ -62,6 +62,8 @@ pub struct BatteryInfo {
     pub capacity: u8,
     pub status: String,
     pub is_ac_online: bool,
+    #[serde(default)]
+    pub ac_known: bool,
     pub voltage: f32,
     pub current_ma: i32,
     pub power_w: f32,
@@ -81,18 +83,30 @@ pub struct BatteryInfo {
 pub struct BatteryManager;
 
 impl BatteryManager {
-    fn find_power_supply(target_type: &str) -> Option<PathBuf> {
-        let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+    fn power_supplies(target_type: &str) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+            return vec![];
+        };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
-        for path in paths {
-            if let Ok(t) = fs::read_to_string(path.join("type")) {
-                if t.trim().eq_ignore_ascii_case(target_type) {
-                    return Some(path);
-                }
+        paths.retain(|path| {
+            fs::read_to_string(path.join("type"))
+                .is_ok_and(|t| t.trim().eq_ignore_ascii_case(target_type))
+        });
+        paths
+    }
+
+    fn ac_state<'a>(inputs: impl Iterator<Item = Option<&'a str>>) -> Option<bool> {
+        let mut seen = false;
+        let mut unknown = false;
+        for online in inputs {
+            match online.map(str::trim) {
+                Some("1") => return Some(true),
+                Some("0") => seen = true,
+                _ => unknown = true,
             }
         }
-        None
+        (seen && !unknown).then_some(false)
     }
 
     fn read_u64(path: &Path) -> Option<u64> {
@@ -103,7 +117,12 @@ impl BatteryManager {
         fs::read_to_string(path).ok()?.trim().parse().ok()
     }
 
-    fn read_charge_or_energy_uah(bat_base: &Path, charge_name: &str, energy_name: &str, voltage_uv: u64) -> u64 {
+    fn read_charge_or_energy_uah(
+        bat_base: &Path,
+        charge_name: &str,
+        energy_name: &str,
+        voltage_uv: u64,
+    ) -> u64 {
         if let Some(val) = Self::read_u64(&bat_base.join(charge_name)) {
             return val;
         }
@@ -116,8 +135,11 @@ impl BatteryManager {
     }
 
     fn read_sysfs_raw() -> Option<(BatteryInfo, String)> {
-        let bat_base = Self::find_power_supply("Battery")?;
-        let ac_base = Self::find_power_supply("Mains");
+        let bat_base = Self::power_supplies("Battery").into_iter().next()?;
+        let mains: Vec<_> = Self::power_supplies("Mains")
+            .into_iter()
+            .map(|p| fs::read_to_string(p.join("online")).ok())
+            .collect();
 
         let capacity: u8 = Self::read_u64(&bat_base.join("capacity"))
             .map(|v| v.min(100) as u8)
@@ -131,21 +153,28 @@ impl BatteryManager {
 
         let current_ua: i64 = match (current_now, power_now) {
             (Some(c), _) => c,
-            (None, Some(p)) if voltage_uv > 0 => ((p as i128 * 1_000_000) / voltage_uv as i128) as i64,
+            (None, Some(p)) if voltage_uv > 0 => {
+                ((p as i128 * 1_000_000) / voltage_uv as i128) as i64
+            }
             _ => 0,
         };
 
-        let charge_now_uah = Self::read_charge_or_energy_uah(&bat_base, "charge_now", "energy_now", voltage_uv);
-        let charge_full_uah = Self::read_charge_or_energy_uah(&bat_base, "charge_full", "energy_full", voltage_uv);
-        let charge_full_design_uah = Self::read_charge_or_energy_uah(&bat_base, "charge_full_design", "energy_full_design", voltage_uv);
+        let charge_now_uah =
+            Self::read_charge_or_energy_uah(&bat_base, "charge_now", "energy_now", voltage_uv);
+        let charge_full_uah =
+            Self::read_charge_or_energy_uah(&bat_base, "charge_full", "energy_full", voltage_uv);
+        let charge_full_design_uah = Self::read_charge_or_energy_uah(
+            &bat_base,
+            "charge_full_design",
+            "energy_full_design",
+            voltage_uv,
+        );
         let cycle_count: u32 = Self::read_u64(&bat_base.join("cycle_count"))
             .map(|v| v as u32)
             .unwrap_or(0);
 
-        let is_ac_online = ac_base
-            .and_then(|p| fs::read_to_string(p.join("online")).ok())
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false);
+        let ac = Self::ac_state(mains.iter().map(Option::as_deref));
+        let is_ac_online = ac.unwrap_or(false);
 
         let voltage = (voltage_uv as f32) / 1_000_000.0;
         let current_ma = (current_ua / 1000) as i32;
@@ -156,7 +185,8 @@ impl BatteryManager {
         };
 
         let health_percent = if charge_full_design_uah > 0 && charge_full_uah > 0 {
-            ((charge_full_uah as f32 / charge_full_design_uah as f32) * 100.0).clamp(0.0, 100.0) as u8
+            ((charge_full_uah as f32 / charge_full_design_uah as f32) * 100.0).clamp(0.0, 100.0)
+                as u8
         } else {
             0
         };
@@ -178,6 +208,7 @@ impl BatteryManager {
             capacity,
             status,
             is_ac_online,
+            ac_known: ac.is_some(),
             voltage,
             current_ma,
             power_w,
@@ -236,35 +267,31 @@ impl BatteryManager {
         Ok(msg)
     }
 
-    pub fn get_limit() -> BatteryLimitMode {
-        let ec = EcInterface::new();
-        if let Ok(mode_byte) = ec.read(ADDR_BAT_LIMIT_MODE) {
-            match mode_byte {
-                0x01 => return BatteryLimitMode::Healthy,
-                0x02 => return BatteryLimitMode::Balanced,
-                0x00 => return BatteryLimitMode::Standard,
-                _ => {}
-            }
-        }
-        if let Ok(up) = ec.read(ADDR_BAT_LIMIT_UP) {
-            if up <= 65 && up > 0 {
-                return BatteryLimitMode::Healthy;
-            } else if up <= 85 && up > 65 {
-                return BatteryLimitMode::Balanced;
-            } else if up > 85 {
-                return BatteryLimitMode::Standard;
-            }
-        }
-        BatteryLimitMode::Standard
+    pub(crate) fn read_limit() -> Option<BatteryLimitMode> {
+        EcInterface::new().with_lock(|ec| {
+            let byte = ec.read(ADDR_BAT_LIMIT_MODE).ok()?;
+            let pair = (
+                ec.read(ADDR_BAT_LIMIT_UP).ok()?,
+                ec.read(ADDR_BAT_LIMIT_DOWN).ok()?,
+            );
+            [
+                BatteryLimitMode::Healthy,
+                BatteryLimitMode::Balanced,
+                BatteryLimitMode::Standard,
+            ]
+            .into_iter()
+            .find(|m| m.mode_byte() == byte && m.thresholds() == pair)
+        })
     }
 
-    pub fn get_battery_info(current_mode: BatteryLimitMode) -> BatteryInfo {
+    pub fn get_battery_info(current_mode: Option<BatteryLimitMode>) -> BatteryInfo {
         let (mut info, raw_status) = Self::read_sysfs_raw().unwrap_or_else(|| {
             (
                 BatteryInfo {
                     capacity: 0,
                     status: "未检测到电池".to_string(),
                     is_ac_online: false,
+                    ac_known: false,
                     voltage: 0.0,
                     current_ma: 0,
                     power_w: 0.0,
@@ -273,7 +300,7 @@ impl BatteryManager {
                     charge_now_mah: 0,
                     charge_full_mah: 0,
                     charge_design_mah: 0,
-                    limit_mode: current_mode.to_i32(),
+                    limit_mode: current_mode.map_or(-1, |m| m.to_i32()),
                     limit_mode_reg: 0,
                     limit_up: 0,
                     limit_down: 0,
@@ -294,15 +321,16 @@ impl BatteryManager {
             }
         }
 
-        let (up_target, down_target) = current_mode.thresholds();
-        let limit_mode_reg = ec.read(ADDR_BAT_LIMIT_MODE).unwrap_or(current_mode.mode_byte());
-        let limit_up = ec.read(ADDR_BAT_LIMIT_UP).unwrap_or(up_target);
-        let limit_down = ec.read(ADDR_BAT_LIMIT_DOWN).unwrap_or(down_target);
+        let (limit_up, limit_down) = current_mode.map(|m| m.thresholds()).unwrap_or_default();
+        let limit_mode_reg = current_mode.map(|m| m.mode_byte()).unwrap_or_default();
 
         let (status_cn, hardware_msg) = match raw_status.as_str() {
             "Charging" => (
                 "正在充电".to_string(),
-                format!("EC 正在充电中，达到设定上限 ({}%) 时主板将自动切断充电回路", limit_up),
+                format!(
+                    "EC 正在充电中，达到设定上限 ({}%) 时主板将自动切断充电回路",
+                    limit_up
+                ),
             ),
             "Discharging" => (
                 "电池放电中".to_string(),
@@ -313,7 +341,8 @@ impl BatteryManager {
                 "电池电量已达上限，EC 处于停止充电维持模式".to_string(),
             ),
             _ => {
-                if info.is_ac_online && info.capacity >= limit_up && limit_up < 100 {
+                if info.is_ac_online && info.capacity >= limit_up && limit_up > 0 && limit_up < 100
+                {
                     (
                         "未充电 (适配器直通)".to_string(),
                         format!(
@@ -327,20 +356,39 @@ impl BatteryManager {
                         "电源已接通，当前未在充电".to_string(),
                     )
                 } else {
-                    (
-                        "未充电".to_string(),
-                        "电池处于空闲待机状态".to_string(),
-                    )
+                    ("未充电".to_string(), "电池处于空闲待机状态".to_string())
                 }
             }
         };
 
-        info.limit_mode = current_mode.to_i32();
+        info.limit_mode = current_mode.map_or(-1, |m| m.to_i32());
         info.limit_mode_reg = limit_mode_reg;
         info.limit_up = limit_up;
         info.limit_down = limit_down;
         info.status = status_cn;
-        info.hardware_status_msg = hardware_msg;
+        info.hardware_status_msg = if current_mode.is_some() {
+            hardware_msg
+        } else {
+            "限充状态尚未确认".into()
+        };
         info
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BatteryManager;
+    #[test]
+    fn unknown_ac_is_not_a_battery_transition() {
+        for (inputs, expected) in [
+            (vec![], None),
+            (vec![None], None),
+            (vec![Some("0"), None], None),
+            (vec![Some("1"), None], Some(true)),
+            (vec![Some("0")], Some(false)),
+            (vec![Some("0"), Some("1")], Some(true)),
+        ] {
+            assert_eq!(BatteryManager::ac_state(inputs.into_iter()), expected);
+        }
     }
 }

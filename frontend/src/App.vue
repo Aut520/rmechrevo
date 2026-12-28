@@ -10,10 +10,7 @@ import type {
   Telemetry,
   CustomTuningConfig,
   BatteryInfo,
-  SystemInfo,
   DriverStatus,
-  AcpiPatchStatus,
-  HibernateStatus,
   ConfirmationInfo,
   RgbState,
   Sample
@@ -43,7 +40,7 @@ const active = ref<Tab>('overview')
 const overlay = ref<'settings' | 'history' | 'tuning' | null>(null)
 const confirmation = ref<ConfirmationInfo | null>(null)
 const { online, synced, pending, pendingLabel, busy, notice, history, notify, disconnect, refresh, command, receipt, submittedTuning } = useCommands()
-const { rules, program, evaluate } = useAutomation(message => notify(message, 'error'))
+const { rules, evaluate, resetAutomation } = useAutomation(message => notify(message, 'error'))
 const samples = ref<Sample[]>([])
 const hasBattery = computed(() => batteryInfo.charge_full_mah > 0 || batteryInfo.capacity > 0 || batteryInfo.voltage > 0)
 const linkState = computed(() => online.value ? (synced.value ? '守护服务在线' : '同步设备中') : '离线 · 自动重连中')
@@ -55,15 +52,8 @@ const tuningInfo = ref('')
 const main = ref<HTMLElement>()
 watch(active, () => main.value?.scrollTo(0, 0), { flush: 'post' })
 
-const systemInfo = reactive<SystemInfo>({
-  product_name: 'Linux 硬件控制中心',
-  bios_version: '',
-  cpu_name: '',
-  gpu_name: '',
-  is_uniwill_loaded: false,
-  has_hwmon_fans: false,
-  has_acpi_call: false
-})
+const syncWarnings = ref<string[]>([])
+const gpuPowerUnknown = ref(false)
 
 const telemetry = reactive<Telemetry>({
   cpu_temp: null,
@@ -134,36 +124,6 @@ const driverStatus = reactive<DriverStatus>({
   }
 })
 
-const acpiPatchStatus = reactive<AcpiPatchStatus>({
-  dsdt_applied: false,
-  ssdt_sound_applied: false,
-  ssdt_sound_needed: false,
-  ssdt_d3cold_applied: false,
-  ssdt_d3cold_needed: false,
-  active_in_kernel: false,
-  message: ''
-})
-
-const hibernateStatus = reactive<HibernateStatus>({
-  kernel_resume_configured: false,
-  kernel_resume_param: '',
-  swap_uuid: '',
-  swap_device: '',
-  swap_major_minor: '',
-  sys_power_resume: '',
-  nvidia_preserve_vram: false,
-  nvidia_tmp_on_disk: false,
-  nvidia_services_ready: false,
-  swap_size_gb: 0,
-  ram_size_gb: 0,
-  swap_sufficient: false,
-  zram_priority_conflict: false,
-  dracut_resume_module: false,
-  all_healthy: false,
-  summary: ''
-})
-
-
 function syncTuning(config: CustomTuningConfig, submitted?: CustomTuningConfig) {
   const replace = !dirty.value || (submitted && !differences(tuning.value, submitted).length)
   applied.value = cloneConfig(config)
@@ -171,6 +131,8 @@ function syncTuning(config: CustomTuningConfig, submitted?: CustomTuningConfig) 
 }
 
 function applyFullStatus(p: any) {
+  syncWarnings.value = p.sync_warnings || []
+  gpuPowerUnknown.value = !!p.dgpu_power_unknown
   if (p.mode !== undefined) currentMode.value = p.mode
   if (p.turbo_sub_mode !== undefined) turboSubMode.value = p.turbo_sub_mode
   if (p.fan_boost !== undefined) fanBoost.value = p.fan_boost
@@ -191,8 +153,6 @@ function applyFullStatus(p: any) {
   if (p.gpu_mode_code) gpuModeCode.value = p.gpu_mode_code
   if ('pending_gpu_mode' in p) pendingGpuMode.value = p.pending_gpu_mode ?? null
   if (p.driver_status) Object.assign(driverStatus, p.driver_status)
-  if (p.acpi_patch_status) Object.assign(acpiPatchStatus, p.acpi_patch_status)
-  if (p.hibernate_status) Object.assign(hibernateStatus, p.hibernate_status)
 }
 
 function describeTuning(message: string) {
@@ -208,11 +168,12 @@ function handleIpcEvent(event: any) {
   if (!event) return
   const type = event.type || Object.keys(event)[0]
   const p = event.payload || event[type] || event
-  const submitted = submittedTuning()
-  receipt(type, p)
+  const submitted = submittedTuning(event.request_id)
+  const mine = receipt(type, p, event.request_id)
+  if (event.request_id && !mine) return
   if (p.success === false || type === 'Error') {
     notify(p.message || p.result || '设备操作失败', 'error')
-    refresh()
+    if (p.action !== 'Version' && p.action !== 'Tray') refresh()
     return
   }
   switch (type) {
@@ -222,12 +183,15 @@ function handleIpcEvent(event: any) {
       break
     case 'ModeChanged':
       currentMode.value = p.mode
-      if (p.mode !== 0) turboSubMode.value = 1
-      fanBoost.value = false
+      turboSubMode.value = p.turbo_sub_mode ?? (p.mode === 0 ? turboSubMode.value : 1)
+      fanBoost.value = p.fan_boost ?? false
       if (p.mode === 3 && !submitted && describeTuning(p.result || '')) notify(tuningInfo.value, 'warning')
       break
     case 'TurboSubModeChanged': turboSubMode.value = p.sub_mode; break
-    case 'FanBoostChanged': fanBoost.value = p.enabled; break
+    case 'FanBoostChanged':
+      fanBoost.value = p.enabled
+      if (!mine && p.message) notify(p.message, 'success', false)
+      break
     case 'SwitchChanged':
       if (p.switch_name === 'win_lock') winLock.value = p.state
       if (['touchpad', 'touchpad_disabled'].includes(p.switch_name)) touchpadDisabled.value = p.state
@@ -251,17 +215,19 @@ function handleIpcEvent(event: any) {
       }
       else refresh()
       const warning = describeTuning(p.message || '')
-      notify(warning || '自定义参数已应用', warning ? 'warning' : 'success')
+      if (mine) notify(warning || '自定义参数已应用', warning ? 'warning' : 'success')
       break
     }
     case 'GpuModeResult':
+      gpuPowerUnknown.value = !!p.dgpu_power_unknown
       gpuMode.value = p.current_mode
       gpuModeCode.value = p.gpu_mode_code || 'unknown'
       pendingGpuMode.value = p.pending_gpu_mode ?? null
       break
     case 'DriverInstallResult': Object.assign(driverStatus, p.status); break
-    case 'AcpiPatchResult': Object.assign(acpiPatchStatus, p.status); break
-    case 'HibernateFixResult': Object.assign(hibernateStatus, p.status); break
+  }
+  if (syncWarnings.value.length && ['ModeChanged', 'TuningResult', 'RgbChanged', 'SwitchChanged', 'BatteryLimitChanged'].includes(type)) {
+    refresh()
   }
 }
 
@@ -295,38 +261,49 @@ async function windowAction(action: string) {
 
 function connection(connected: boolean) {
   if (!connected) {
+    if (online.value) resetAutomation()
     disconnect()
     confirmation.value = null
   } else if (!online.value) {
     online.value = true
-    if (!synced.value) refresh()
   }
 }
 
-function onTelemetry(p: Telemetry & { battery?: BatteryInfo | null }) {
+let ecFans: [number | null, number | null] = [null, null]
+let ecFansAt = 0
+function onTelemetry(readings: Telemetry) {
   const now = Date.now()
-  const { battery, ...readings } = p
   Object.assign(telemetry, readings)
+  if (online.value && now - ecFansAt < 3000) {
+    telemetry.fan_cpu_rpm ??= ecFans[0]
+    telemetry.fan_gpu_rpm ??= ecFans[1]
+  }
   samples.value = [...samples.value.filter(sample => now - sample.time < 60000), { ...telemetry, time: now }].slice(-60)
-  if (battery) {
-    const { limit_mode, limit_down, limit_up, hardware_status_msg, limit_mode_reg, ...live } = battery
-    if (!live.cycle_count && batteryInfo.cycle_count) live.cycle_count = batteryInfo.cycle_count
-    if (live.status === '未充电 (电源接通)' && live.is_ac_online && batteryInfo.limit_up > 0 && batteryInfo.limit_up < 100 && live.capacity >= batteryInfo.limit_up) {
-      live.status = '未充电 (适配器直通)'
-    }
-    if (live.status !== batteryInfo.status || batteryInfo.hardware_status_msg.startsWith('正在读取')) batteryInfo.hardware_status_msg = ''
-    Object.assign(batteryInfo, live)
-    if (limit_mode >= 0) {
-      Object.assign(batteryInfo, { limit_mode, limit_down, limit_up, hardware_status_msg, limit_mode_reg })
-      batteryLimitMode.value = limit_mode
-    }
+}
+
+function onPower(battery: BatteryInfo | null) {
+  if (!battery) {
+    batteryInfo.ac_known = false
+    return
+  }
+  const { limit_mode, limit_down, limit_up, hardware_status_msg, limit_mode_reg, ...live } = battery
+  if (!live.cycle_count && batteryInfo.cycle_count) live.cycle_count = batteryInfo.cycle_count
+  if (live.status === '未充电 (电源接通)' && live.is_ac_online && batteryInfo.limit_up > 0 && batteryInfo.limit_up < 100 && live.capacity >= batteryInfo.limit_up) {
+    live.status = '未充电 (适配器直通)'
+  }
+  if (live.status !== batteryInfo.status || batteryInfo.hardware_status_msg.startsWith('正在读取')) batteryInfo.hardware_status_msg = ''
+  Object.assign(batteryInfo, live)
+  if (limit_mode >= 0) {
+    Object.assign(batteryInfo, { limit_mode, limit_down, limit_up, hardware_status_msg, limit_mode_reg })
+    batteryLimitMode.value = limit_mode
   }
   const blocked = () => busy.value || !!confirmation.value || overlay.value === 'tuning' || dirty.value
-  evaluate(battery?.is_ac_online ?? null, currentMode.value, blocked, mode => {
-    return command('SetMode', { mode }).then(ok => {
+  evaluate(battery.ac_known ? battery.is_ac_online : null, currentMode.value, blocked, mode => {
+    return command('SetAutomaticMode', { mode }).then(ok => {
       if (ok) {
         const name = modes.find(item => item.id === mode)?.name
         if (name) notify('已自动切换到' + name)
+        else if (mode === null) notify('自动规则已结束')
       }
       return ok
     })
@@ -341,6 +318,11 @@ onMounted(async () => {
       connection(typeof payload === 'boolean' ? payload : payload.connected)
     }))
     unlisteners.push(await listen<Telemetry>('telemetry', event => onTelemetry(event.payload)))
+    unlisteners.push(await listen<BatteryInfo | null>('power-sample', event => onPower(event.payload)))
+    unlisteners.push(await listen<[number | null, number | null]>('ec-fans', ({ payload }) => {
+      ecFans = payload
+      ecFansAt = Date.now()
+    }))
     const check = async () => {
       try {
         const connected = await invoke<boolean>('check_ipc_connected')
@@ -351,8 +333,6 @@ onMounted(async () => {
     const timer = setInterval(check, 5000)
     unlisteners.push(() => clearInterval(timer))
     await check()
-    const info = await invoke<SystemInfo>('get_system_info')
-    if (info) Object.assign(systemInfo, info)
   } catch (err) { notify('初始化失败，' + err, 'error') }
 })
 
@@ -363,17 +343,17 @@ onUnmounted(() => unlisteners.forEach(stop => stop()))
   <div class="app-shell">
     <div class="app-wallpaper" />
     <div class="app-container">
-      <Sidebar :active="active" :product="systemInfo.product_name" :connected="online && synced" :status="linkState"
+      <Sidebar :active="active" :product="driverStatus.hardware_info.product_name === '--' ? 'Linux 硬件控制中心' : driverStatus.hardware_info.product_name" :connected="online && synced" :status="linkState"
         @select="active = $event" @open-settings="overlay = 'settings'" @history="overlay = 'history'" />
       <div class="app-stage">
         <TitleBar :title="activeTitle" @window-action="windowAction">
           <span v-if="pending" class="progress-label"><LoaderCircle class="spinning" :size="15" />正在{{ pendingLabel }}</span>
           <span v-else-if="!online || !synced" class="status-warn">{{ linkState }}</span>
           <button v-else-if="dirty" class="status-warn" @click="overlay = 'tuning'">调校有未应用的修改</button>
-          <button v-else-if="program" @click="overlay = 'settings'">自动切换 · {{ program }}</button>
+          <button v-else-if="syncWarnings.length" class="status-warn" :title="syncWarnings.join('；')" @click="active = 'system'">部分硬件状态未确认</button>
           <button v-if="hasBattery" class="title-power" @click="active = 'power'">
             <PlugZap v-if="batteryInfo.is_ac_online" :size="16" /><Battery v-else :size="16" />
-            {{ batteryInfo.is_ac_online ? '已插电' : '电池供电' }} · {{ batteryInfo.capacity }}%
+            {{ !batteryInfo.ac_known ? '电源未知' : batteryInfo.is_ac_online ? '已插电' : '电池供电' }} · {{ batteryInfo.capacity }}%
           </button>
         </TitleBar>
         <main ref="main" class="app-main">
@@ -390,9 +370,9 @@ onUnmounted(() => unlisteners.forEach(stop => stop()))
             @select-rgb-effect="selectEffect" @select-rgb-color="([r, g, b]) => command('SetRgbColor', { r, g, b })"
             @toggle-fn-lock="command('SetFnLock', { enabled: !fnLock })" />
           <PowerView v-else-if="active === 'power'" :battery-info="batteryInfo" :has-battery="hasBattery" :battery-limit-mode="batteryLimitMode"
-            :gpu-mode="gpuMode" :gpu-mode-code="gpuModeCode" :pending-gpu-mode="pendingGpuMode" :busy="busy" :pending="pending"
+            :power-unknown="gpuPowerUnknown" :gpu-mode="gpuMode" :gpu-mode-code="gpuModeCode" :pending-gpu-mode="pendingGpuMode" :busy="busy" :pending="pending"
             @refresh-status="command('GetStatus')" @select-battery-limit="command('SetBatteryLimit', { mode: $event })" @confirm-action="confirmAction" />
-          <SystemView v-else :driver-status="driverStatus" :acpi-patch-status="acpiPatchStatus" :hibernate-status="hibernateStatus"
+          <SystemView v-else :driver-status="driverStatus" :warnings="syncWarnings"
             :busy="busy" :pending="pending" :synced="synced" @refresh-status="command('GetStatus')" @confirm-action="confirmAction"
             @notice="(msg, level) => notify(msg, level)" />
         </main>

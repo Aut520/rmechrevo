@@ -12,6 +12,7 @@ const props = defineProps<{
   batteryLimitMode: number
   gpuMode: string
   gpuModeCode: GpuModeCode
+  powerUnknown: boolean
   pendingGpuMode: string | null
   busy: boolean
   pending: Action | null
@@ -22,10 +23,11 @@ const emit = defineEmits<{
   'confirm-action': [title: string, detail: string, action: Action, payload?: Record<string, any>]
 }>()
 const direct = computed(() => props.gpuModeCode === 'direct')
-const off = computed(() => props.gpuModeCode === 'integrated_only')
+const off = computed(() => props.powerUnknown || props.gpuModeCode === 'integrated_only')
 const unknown = computed(() => props.gpuModeCode === 'unknown')
 const output = computed(() => unknown.value ? props.gpuMode : direct.value ? '独显直连' : '混合输出')
 const powerState = computed(() => {
+  if (props.powerUnknown) return '供电状态未知，请先恢复独显供电'
   if (unknown.value) return '等待检测显示模式'
   if (direct.value) return '已接通 · 直连模式锁定'
   return off.value ? '已断开 · 当前仅使用核显' : '已接通 · 按需调用独显'
@@ -70,7 +72,7 @@ function changeMux(target: boolean) {
         <div class="battery-ring" :style="{ '--charge': (hasBattery ? batteryInfo.capacity : 0) + '%' }">
           <strong class="tabular">{{ hasBattery ? batteryInfo.capacity + '%' : '—' }}</strong>
         </div>
-        <div><strong>{{ batteryInfo.status }}</strong><p class="muted">{{ hasBattery ? batteryInfo.is_ac_online ? '外接适配器' : '使用电池' : '等待检测' }}</p></div>
+        <div><strong>{{ batteryInfo.status }}</strong><p class="muted">{{ hasBattery ? !batteryInfo.ac_known ? '电源状态未知' : batteryInfo.is_ac_online ? '外接适配器' : '使用电池' : '等待检测' }}</p></div>
       </div>
       <div class="metrics">
         <div v-for="[key, value] in metrics" :key="key"><span>{{ key }}</span><b class="tabular">{{ hasBattery ? value : '—' }}</b></div>
@@ -110,7 +112,7 @@ function changeMux(target: boolean) {
       </div>
       <div class="gpu-row">
         <div><strong>运行时独显供电</strong><p>{{ pending === 'SetDgpuRuntimePower' ? '正在切换供电…' : powerState }}</p></div>
-        <button v-if="!direct && !unknown" class="btn" :class="off ? 'btn-primary' : 'btn-danger'" :disabled="busy"
+        <button v-if="powerUnknown || (!direct && !unknown)" class="btn" :class="off ? 'btn-primary' : 'btn-danger'" :disabled="busy"
           @click="emit('confirm-action', off ? '恢复独显供电' : '切断独显供电', off ? '重新接通独立显卡供电。' : '请先保存工作并关闭使用独显的应用。切断后将仅使用核显。', 'SetDgpuRuntimePower', { power_on: off })">
           <component :is="off ? Zap : ZapOff" :size="15" />{{ off ? '恢复供电' : '切断供电' }}
         </button>

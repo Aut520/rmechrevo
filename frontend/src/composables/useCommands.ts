@@ -24,13 +24,11 @@ const commands = {
   SwitchGpuMode: ['GpuModeResult', '切换显卡输出'],
   SetDgpuRuntimePower: ['GpuModeResult', '切换独显供电'],
   InstallDrivers: ['DriverInstallResult', '加载硬件驱动'],
-  InstallAcpiPatches: ['AcpiPatchResult', '部署睡眠补丁'],
-  RollbackAcpiPatches: ['AcpiPatchResult', '回滚睡眠补丁'],
-  InstallHibernateFix: ['HibernateFixResult', '加固休眠配置'],
-  RollbackHibernateFix: ['HibernateFixResult', '回滚休眠配置']
+  SetAutomaticMode: ['ModeChanged', '自动切换性能模式']
 }
 export type Action = keyof typeof commands
 interface Request {
+  id: string
   action: Action
   payload: Record<string, any>
   resolve: (ok: boolean) => void
@@ -46,6 +44,7 @@ export function useCommands() {
   const notice = ref<NoticeInfo | null>(null)
   const history = ref<HistoryItem[]>([])
   let request: Request | undefined
+  let nextId = 0
 
   function notify(message: string, level: NoticeInfo['level'] = 'success', popup = true) {
     const item = { message, level }
@@ -88,10 +87,10 @@ export function useCommands() {
         synced.value = false
         notify(label + '尚未收到回执，正在重新同步', 'warning')
         refresh()
-      }, /^(Install|Rollback)/.test(action) ? 180000 : 45000)
-      const tx = { action, payload, resolve, timer }
+      }, action === 'InstallDrivers' ? 180000 : 45000)
+      const tx = { id: Date.now().toString(36) + '-' + ++nextId, action, payload, resolve, timer }
       request = tx
-      invoke('send_command', { action, payload }).catch(err => {
+      invoke('send_command', { action, payload, requestId: tx.id }).catch(err => {
         if (request !== tx) return
         finish(false)
         notify(label + '失败，' + err, 'error')
@@ -100,30 +99,29 @@ export function useCommands() {
     })
   }
 
-  function receipt(type: string, p: Record<string, any>) {
-    if (!request) return
+  function receipt(type: string, p: Record<string, any>, id?: string) {
+    if (!request || !id || request.id !== id) return false
     const { action, payload } = request
     const [event, label, key] = commands[action]
-    if (type === 'Error') {
-      if (p.action && !['IPC', action].includes(p.action)) return
-    } else {
-      if (type !== event) return
-      if (key && key !== (p.switch_name === 'touchpad' ? 'touchpad_disabled' : p.switch_name)) return
-      if (type === 'TuningResult' && p.config && differences(payload.config, p.config).length) return
-      if (p.success !== false && payload.mode !== undefined && p.mode !== payload.mode) return
-      if (type === 'ModeChanged' && p.source && p.source !== '桌面控制台面板') return
+    if (type !== 'Error') {
+      if (type !== event) return false
+      if (key && key !== (p.switch_name === 'touchpad' ? 'touchpad_disabled' : p.switch_name)) return false
+      if (type === 'TuningResult' && p.config && differences(payload.config, p.config).length) return false
+      if (p.success !== false && typeof payload.mode === 'number' && p.mode !== payload.mode) return false
+      if (p.success !== false && action === 'SetFanBoost' && p.enabled !== payload.enabled) return false
     }
     const ok = type !== 'Error' && p.success !== false
     finish(ok)
-    if (!ok) return
-    if (action === 'SetCustomTuning') return
-    const important = /^(Install|Rollback|SwitchGpu|SetDgpu)/.test(action)
-    const detail = important && p.message ? p.message : label + '完成'
-    notify(detail, 'success', important || action === 'GetStatus')
+    if (ok && action !== 'SetCustomTuning' && action !== 'SetAutomaticMode') {
+      const important = /^(Install|SwitchGpu|SetDgpu)/.test(action)
+      const detail = (important || action === 'SetFanBoost') && p.message ? p.message : label + '完成'
+      notify(detail, 'success', important || action === 'GetStatus')
+    }
+    return true
   }
 
-  function submittedTuning(): CustomTuningConfig | undefined {
-    return request?.action === 'SetCustomTuning' ? request.payload.config : undefined
+  function submittedTuning(id?: string): CustomTuningConfig | undefined {
+    return request?.action === 'SetCustomTuning' && request.id === id ? request.payload.config : undefined
   }
 
   return { online, synced, pending, pendingLabel, busy, notice, history, notify, disconnect, refresh, command, receipt, submittedTuning }

@@ -19,7 +19,6 @@ pub struct SensorReadings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FanSource {
     UniwillHwmon(PathBuf),
-    EcDirect,
     Unavailable,
 }
 
@@ -50,7 +49,7 @@ impl HardwareSensors {
 
         let (fan_cpu_rpm, fan_gpu_rpm, fan_source) = match Self::read_hwmon_fans() {
             Some((c_rpm, g_rpm, path)) => (c_rpm, g_rpm, FanSource::UniwillHwmon(path)),
-            None => Self::read_ec_fans(),
+            None => (None, None, FanSource::Unavailable),
         };
 
         SensorReadings {
@@ -232,27 +231,20 @@ impl HardwareSensors {
         None
     }
 
-    fn read_ec_fans() -> (Option<u32>, Option<u32>, FanSource) {
-        if !Path::new("/proc/acpi/call").exists() {
-            return (None, None, FanSource::Unavailable);
-        }
-
+    pub(crate) fn read_ec_fans() -> (Option<u32>, Option<u32>) {
+        use crate::ec::registers::*;
         let ec = crate::ec::EcInterface::new();
         ec.with_lock(|locked| {
-            let cpu_rpm = match (locked.read(0x0464), locked.read(0x0465)) {
+            let cpu_rpm = match (locked.read(ADDR_FAN_CPU_RPM_HI), locked.read(ADDR_FAN_CPU_RPM_LO)) {
                 (Ok(hi), Ok(lo)) => Some(u16::from_be_bytes([hi, lo]) as u32),
                 _ => None,
             };
-            let gpu_rpm = match (locked.read(0x046B), locked.read(0x046C)) {
+            let gpu_rpm = match (locked.read(ADDR_FAN_GPU_RPM_LO), locked.read(ADDR_FAN_GPU_RPM_HI)) {
                 (Ok(lo), Ok(hi)) => Some(u16::from_le_bytes([lo, hi]) as u32),
                 _ => None,
             };
 
-            if cpu_rpm.is_some() || gpu_rpm.is_some() {
-                (cpu_rpm, gpu_rpm, FanSource::EcDirect)
-            } else {
-                (None, None, FanSource::Unavailable)
-            }
+            (cpu_rpm, gpu_rpm)
         })
     }
 }
@@ -262,6 +254,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires live sensor devices"]
     fn test_sensors() {
         let r = HardwareSensors::read_all();
         if let Some(t) = r.cpu_temp {

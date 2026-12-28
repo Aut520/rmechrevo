@@ -53,6 +53,7 @@ pub const MODE_RAGE_BASE: u8 = 0x10;
 pub const MODE_BALANCED_BASE: u8 = 0x00;
 pub const MODE_OFFICE_BASE: u8 = 0xA0;
 pub const MODE_CUSTOM_BASE: u8 = 0x80;
+pub const FLAG_MAFAN_BOOST: u8 = 0x40;
 
 pub const MODE_RAGE_INDEX: u8 = 0x02;
 pub const MODE_BALANCED_INDEX: u8 = 0x00;

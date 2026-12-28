@@ -34,6 +34,13 @@ impl GpuOutputMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimePower {
+    On,
+    Off,
+    Unknown,
+}
+
 pub struct GpuModeManager;
 
 impl GpuModeManager {
@@ -51,46 +58,84 @@ impl GpuModeManager {
     }
 
     pub fn detect_current_mode() -> GpuOutputMode {
-        if let Ok(entries) = fs::read_dir("/sys/class/drm") {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.contains("eDP") {
-                    let status_path = entry.path().join("status");
-                    if let Ok(status) = fs::read_to_string(&status_path) {
-                        if status.trim() == "connected" {
-                            let real_card_dir = match fs::canonicalize(entry.path()) {
-                                Ok(p) => p.parent().map(|p| p.to_path_buf()),
-                                Err(_) => None,
-                            };
-                            if let Some(card_dir) = real_card_dir {
-                                let vendor_path = card_dir.join("device/vendor");
-                                if let Ok(vendor_str) = fs::read_to_string(&vendor_path) {
-                                    let v = vendor_str.trim().to_lowercase();
-                                    if v.contains("0x10de") {
-                                        return GpuOutputMode::Direct;
-                                    } else if v.contains("0x1002") || v.contains("0x8086") {
-                                        return GpuOutputMode::Hybrid;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+            return GpuOutputMode::Unknown;
+        };
+        let mut found = None;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return GpuOutputMode::Unknown;
+            };
+            if !entry.file_name().to_string_lossy().contains("-eDP-") {
+                continue;
             }
+            let status = fs::read_to_string(entry.path().join("status"));
+            match status.as_deref().map(str::trim) {
+                Ok("connected") => {}
+                Ok("disconnected") => continue,
+                _ => return GpuOutputMode::Unknown,
+            }
+            let vendor = Self::connector_vendor(&entry.path());
+            let mode = match vendor.as_deref() {
+                Some("0x10de") => GpuOutputMode::Direct,
+                Some("0x1002" | "0x8086") => GpuOutputMode::Hybrid,
+                _ => return GpuOutputMode::Unknown,
+            };
+            if found.is_some_and(|prev| prev != mode) {
+                return GpuOutputMode::Unknown;
+            }
+            found = Some(mode);
         }
+        found.unwrap_or(GpuOutputMode::Unknown)
+    }
 
-        Self::detect_nvram_mode()
+    fn connector_vendor(connector: &Path) -> Option<String> {
+        let path = fs::canonicalize(connector).ok()?;
+        Some(
+            fs::read_to_string(path.parent()?.join("device/vendor"))
+                .ok()?
+                .trim()
+                .to_ascii_lowercase(),
+        )
+    }
+
+    fn external_output_in_use() -> bool {
+        let Ok(mut entries) = fs::read_dir("/sys/class/drm") else {
+            return true;
+        };
+        entries.any(|entry| {
+            let Ok(entry) = entry else { return true };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("card") || !name.contains('-') || name.contains("-eDP-") {
+                return false;
+            }
+            let p = entry.path();
+            if fs::read_to_string(p.join("status")).is_ok_and(|s| s.trim() == "disconnected") {
+                return false;
+            }
+            !matches!(
+                Self::connector_vendor(&p).as_deref(),
+                Some("0x1002" | "0x8086")
+            )
+        })
     }
 
     pub fn switch_mode(target: GpuOutputMode) -> Result<String, String> {
         let path = Path::new(EFIVAR_PATH);
         if !path.exists() {
-            return Err("找不到 OemMagicVariable NVRAM 节点，系统可能未以 UEFI 启动或未挂载 efivarfs".into());
+            return Err(
+                "找不到 OemMagicVariable NVRAM 节点，系统可能未以 UEFI 启动或未挂载 efivarfs"
+                    .into(),
+            );
         }
 
         let mut data = fs::read(path).map_err(|e| format!("读取 efivar 失败: {}", e))?;
         if data.len() != 184 {
-            return Err(format!("efivar 长度异常: {} 字节 (预期 184 字节)，中止修改以保护主板", data.len()));
+            return Err(format!(
+                "efivar 长度异常: {} 字节 (预期 184 字节)，中止修改以保护主板",
+                data.len()
+            ));
         }
 
         let target_byte = match target {
@@ -104,13 +149,29 @@ impl GpuModeManager {
             return Ok(format!("当前已是 {}，无需改动", target.name()));
         }
 
-        let _ = Command::new("chattr").args(["-i", EFIVAR_PATH]).status();
-
+        let change_flag = |flag: &str| -> Result<(), String> {
+            let r = Command::new("chattr")
+                .args([flag, EFIVAR_PATH])
+                .output()
+                .map_err(|e| format!("无法调整 EFI 属性: {e}"))?;
+            if r.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "调整 EFI 属性 {flag} 失败：{}",
+                    String::from_utf8_lossy(&r.stderr)
+                ))
+            }
+        };
+        change_flag("-i")?;
         data[0x66] = target_byte;
-
-        fs::write(path, &data).map_err(|e| format!("写入 efivar 失败: {}", e))?;
-
-        let _ = Command::new("chattr").args(["+i", EFIVAR_PATH]).status();
+        let written = fs::write(path, &data).map_err(|e| format!("写入 efivar 失败: {e}"));
+        let restored = change_flag("+i");
+        restored?;
+        written?;
+        if Self::detect_nvram_mode() != target {
+            return Err("显卡启动配置回读不一致".into());
+        }
 
         Ok(format!(
             "成功修改显卡模式为 {} (0x66: 0x{:02x} -> 0x{:02x})。注意：必须重启电脑后生效！",
@@ -120,27 +181,120 @@ impl GpuModeManager {
         ))
     }
 
-    pub fn set_dgpu_runtime_power(power_on: bool) -> Result<String, String> {
-        let ec = crate::ec::EcInterface::new();
-        if Self::detect_current_mode() != GpuOutputMode::Hybrid {
-            return Err(if power_on {
-                "当前为独显直连或显示拓扑未知，无需操作运行时独显供电".into()
-            } else {
-                "当前为独显直连或显示拓扑未知，后端已强制拒绝切断独显供电以防黑屏".into()
-            });
+    pub fn set_dgpu_runtime_power(
+        power_on: bool,
+        state: &mut RuntimePower,
+    ) -> Result<String, String> {
+        let live = Self::detect_current_mode();
+        let external = !power_on && Self::external_output_in_use();
+        crate::ec::EcInterface::new().with_lock(|ec| {
+            Self::transition(live, external, power_on, state, |method| {
+                ec.acpi_call_raw(method).map(|_| ())
+            })
+        })
+    }
+
+    fn transition(
+        live: GpuOutputMode,
+        external: bool,
+        power_on: bool,
+        state: &mut RuntimePower,
+        mut call: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<String, String> {
+        const ON: &str = r"\_SB.PCI0.GPP0.PG00._ON";
+        if power_on {
+            if live != GpuOutputMode::Hybrid && *state == RuntimePower::On {
+                return Err("当前拓扑不支持运行时供电切换".into());
+            }
+            call(ON)?;
+            *state = RuntimePower::On;
+            return Ok("已恢复独显供电".into());
         }
-        if !power_on {
-            ec.acpi_call_raw("\\_SB.PCI0.GPP0.PG00._OFF")?;
-            ec.acpi_call_raw("\\_SB.PCI0.GPP0.PEGP.GC6I")?;
-            ec.acpi_call_raw("\\_SB.PCI0.GPP0.GSTA")?;
-            let msg = "已通过 ACPI 彻底切断 NVIDIA 独显回路供电 (iGPU Only 极速省电)".to_string();
-            crate::log_debug!("[显卡电源] {}", msg);
-            Ok(msg)
-        } else {
-            ec.acpi_call_raw("\\_SB.PCI0.GPP0.PG00._ON")?;
-            let msg = "已恢复 NVIDIA 独显回路供电".to_string();
-            crate::log_debug!("[显卡电源] {}", msg);
-            Ok(msg)
+        if live != GpuOutputMode::Hybrid {
+            return Err("未确认内屏由核显驱动，拒绝切断独显供电".into());
+        }
+        if external {
+            return Err("检测到独显或未知外接显示输出，请先断开外接显示器".into());
+        }
+        if *state != RuntimePower::On {
+            return Err("请先恢复独显供电，确认状态后再试".into());
+        }
+        for method in [
+            r"\_SB.PCI0.GPP0.PG00._OFF",
+            r"\_SB.PCI0.GPP0.PEGP.GC6I",
+            r"\_SB.PCI0.GPP0.GSTA",
+        ] {
+            if let Err(error) = call(method) {
+                return match call(ON) {
+                    Ok(()) => {
+                        *state = RuntimePower::On;
+                        Err(format!("{error}；已恢复供电"))
+                    }
+                    Err(re) => {
+                        *state = RuntimePower::Unknown;
+                        Err(format!("{error}；供电恢复失败：{re}，状态未知"))
+                    }
+                };
+            }
+        }
+        *state = RuntimePower::Off;
+        Ok("独显已断电，当前仅使用核显".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn non_live_hybrid_and_external_outputs_never_power_off() {
+        for (mode, external) in [
+            (GpuOutputMode::Direct, false),
+            (GpuOutputMode::Unknown, false),
+            (GpuOutputMode::Hybrid, true),
+        ] {
+            assert!(
+                GpuModeManager::transition(
+                    mode,
+                    external,
+                    false,
+                    &mut RuntimePower::On,
+                    |_| panic!("no ACPI writes")
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn every_failed_step_attempts_power_recovery() {
+        for failed in 0..3 {
+            for recovery in [true, false] {
+                let mut state = RuntimePower::On;
+                let mut methods = vec![];
+                let r = GpuModeManager::transition(
+                    GpuOutputMode::Hybrid,
+                    false,
+                    false,
+                    &mut state,
+                    |m| {
+                        methods.push(m.to_owned());
+                        if methods.len() == failed + 1 || (!recovery && m.ends_with("_ON")) {
+                            Err("fake failure".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                assert!(r.is_err());
+                assert!(methods.last().unwrap().ends_with("_ON"));
+                assert_eq!(
+                    state,
+                    if recovery {
+                        RuntimePower::On
+                    } else {
+                        RuntimePower::Unknown
+                    }
+                );
+            }
         }
     }
 }

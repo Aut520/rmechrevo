@@ -82,11 +82,10 @@ license = GPL-3.0-only
 depend = glibc
 depend = gtk3
 depend = webkit2gtk-4.1
-depend = libayatana-appindicator
 depend = librsvg
 depend = systemd
 optdepend = acpi_call-dkms: Required for EC/ACPI register read/write via /proc/acpi/call
-optdepend = nvidia-utils: GPU frequency offset and S4 hibernate VRAM preservation
+optdepend = nvidia-utils: GPU frequency offset
 EOF
 
 tar --owner=0 --group=0 --numeric-owner -C "$PKG_DIR" -cf - .PKGINFO .INSTALL usr | zstd -f -q -19 -T0 -o "$OUTPUT_PKG"
